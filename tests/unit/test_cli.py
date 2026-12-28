@@ -1,0 +1,109 @@
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from ownertrace.cli import main
+
+FIXTURES = Path(__file__).parent.parent / "fixtures/java"
+
+# Aborts the process on any network or file-writing event, and on any subprocess other than
+# the parser worker, whoever raises it. The worker process itself is not covered.
+GUARD = """
+import os, sys
+sys.dont_write_bytecode = True
+def guard(event, args):
+    blocked = event.startswith(("socket.", "subprocess.", "os.exec", "os.posix_spawn", "os.system"))
+    if event == "subprocess.Popen":
+        blocked = list(args[1])[1:] != ["-I", "-m", "ownertrace.java.worker"]
+    # Integer paths are already-open pipes; the null device is the worker's stderr.
+    if event == "open" and isinstance(args[0], (str, bytes)) and args[0] != os.devnull:
+        writes = os.O_WRONLY | os.O_RDWR | os.O_CREAT
+        blocked = isinstance(args[2], int) and bool(args[2] & writes)
+    if blocked:
+        sys.stderr.write(f"BLOCKED {event}\\n")
+        sys.stderr.flush()
+        os._exit(99)
+sys.addaudithook(guard)
+"""
+
+
+def guarded(code: str, *args: str) -> subprocess.CompletedProcess[str]:
+    command = [sys.executable, "-c", GUARD + code, *args]
+    return subprocess.run(command, capture_output=True, text=True, timeout=60)
+
+
+def test_text_output(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["scan", str(FIXTURES)]) == 0
+    assert capsys.readouterr().out == (
+        "Parsed: 1\nPartially parsed: 1\n  Broken.java:4-4\nSkipped: 0\n"
+    )
+
+
+def test_json_output_reports_skipped_files(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["scan", str(FIXTURES), "--json", "--max-file-bytes", "100"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["parsed_files"] == 0
+    assert result["partially_parsed"] == [
+        {"file": "Broken.java", "lines": [{"start": 4, "end": 4}]}
+    ]
+    assert result["skipped"] == [{"path": "OrderController.java", "reason": "file_too_large"}]
+
+
+def test_missing_root_is_an_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["scan", str(tmp_path / "missing")]) == 2
+    assert "cannot open" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows forbids these file names")
+def test_hostile_file_names_are_escaped(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "a\x1b[2J\n\u202eb.java").write_text("class {")
+    assert main(["scan", str(tmp_path)]) == 0
+    text = capsys.readouterr().out
+    assert "a\\x1b[2J\\n\\u202eb.java" in text
+    assert "\x1b" not in text and "\u202e" not in text
+    assert main(["scan", str(tmp_path), "--json"]) == 0
+    assert "\x1b" not in capsys.readouterr().out
+
+
+def test_scan_uses_no_network_writes_or_other_programs() -> None:
+    run = guarded(
+        "from ownertrace.cli import main; sys.exit(main(['scan', sys.argv[1]]))", str(FIXTURES)
+    )
+    assert (run.returncode, run.stderr) == (0, "")
+    assert "Parsed: 1" in run.stdout
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import socket; socket.socket()",
+        "import subprocess; subprocess.run([sys.executable, '-V'])",
+        "open(sys.argv[1], 'w')",
+    ],
+)
+def test_the_guard_itself_works(code: str, tmp_path: Path) -> None:
+    assert guarded(code, str(tmp_path / "out")).returncode == 99
+
+
+def test_hostile_file_does_not_stop_the_scan(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "A.java").write_bytes(b")+" * 3000)
+    (tmp_path / "B.java").write_bytes(b"class B {}")
+    assert main(["scan", str(tmp_path), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["parsed_files"] == 1
+    assert result["skipped"] == [{"path": "A.java", "reason": "parser_limit_reached"}]
+
+
+def test_modules_in_the_current_directory_are_not_imported(tmp_path: Path) -> None:
+    (tmp_path / "tree_sitter.py").write_text("raise SystemExit(98)")
+    (tmp_path / "A.java").write_text("class A {}")
+    code = "from ownertrace.cli import main; sys.exit(main(['scan', '.']))"
+    command = [sys.executable, "-P", "-c", "import sys; " + code]
+    run = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert (run.returncode, run.stdout.splitlines()[0]) == (0, "Parsed: 1")
