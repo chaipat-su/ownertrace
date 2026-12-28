@@ -1,18 +1,23 @@
-"""Command line entry point."""
+"""Build an authorization matrix from source code, offline."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
 from ownertrace import __version__
-from ownertrace.core.model import Skipped
-from ownertrace.io.reader import Limits, SourceTree, UnsafePath
-from ownertrace.java.parser import JavaParser, ParserLimit
+from ownertrace.analyze import analyze
+from ownertrace.core.model import AuthStatus, OwnershipStatus, Result
+from ownertrace.core.project import LANGUAGES, load
+from ownertrace.io.reader import Limits, SourceTree
+from ownertrace.lang.parser import SourceParser
+from ownertrace.report import csv_report, html_report
+from ownertrace.report.table import document
+from ownertrace.routes.noir import RoutesError, load_noir
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -20,34 +25,41 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         tree = SourceTree(args.path, Limits(max_file_bytes=args.max_file_bytes))
     except (OSError, ValueError, RuntimeError) as error:
-        print(
-            f"ownertrace: cannot open {_printable(str(args.path))}: {_printable(str(error))}",
-            file=sys.stderr,
-        )
-        return 2
-
-    result = _inventory(tree)
-    if args.json:
-        # ensure_ascii keeps control characters and lone surrogates out of the terminal.
-        print(json.dumps(result, indent=2, ensure_ascii=True))
-    else:
-        _print_text(result)
-    return 0
+        return _fail(f"cannot open {args.path}: {error}")
+    return _check(tree, args) if args.command == "check" else _scan(tree, args)
 
 
 def _arguments() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ownertrace", description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
-    scan = commands.add_parser("scan", help="read a source tree and report what can be analyzed")
-    scan.add_argument("path", type=Path, help="root of the Java source tree")
-    scan.add_argument("--json", action="store_true", help="print JSON")
+
+    scan = commands.add_parser("scan", help="build the authorization matrix")
+    scan.add_argument("path", type=Path, help="root of the source tree")
     scan.add_argument(
-        "--max-file-bytes",
-        type=_positive,
-        default=Limits().max_file_bytes,
-        help="skip larger files (default: %(default)s)",
+        "--routes",
+        type=Path,
+        required=True,
+        metavar="FILE",
+        help='endpoint list from OWASP Noir: "noir scan PATH -f json -o FILE"',
     )
+    scan.add_argument("--json", type=Path, metavar="FILE", help="write the JSON report")
+    scan.add_argument("--csv", type=Path, metavar="FILE", help="write the CSV report")
+    scan.add_argument("--html", type=Path, metavar="FILE", help="write the HTML report")
+    scan.add_argument("--force", action="store_true", help="replace existing report files")
+
+    check = commands.add_parser("check", help="report which source files can be read and parsed")
+    check.add_argument("path", type=Path, help="root of the source tree")
+    check.add_argument("--json", action="store_true", help="print JSON")
+
+    for command in (scan, check):
+        command.add_argument(
+            "--max-file-bytes",
+            type=_positive,
+            default=Limits().max_file_bytes,
+            metavar="N",
+            help="skip larger files (default: %(default)s)",
+        )
     return parser
 
 
@@ -58,43 +70,95 @@ def _positive(value: str) -> int:
     return number
 
 
-def _inventory(tree: SourceTree) -> dict[str, Any]:
-    parsed = 0
-    partial: list[dict[str, Any]] = []
-    unread: list[Skipped] = []
-    with JavaParser() as parser:
-        for path in tree.files(".java"):
-            try:
-                errors = parser.parse(tree.read(path)).errors
-            except UnsafePath as refused:
-                unread.append(Skipped(path, str(refused)))
-                continue
-            except ParserLimit:
-                unread.append(Skipped(path, "parser_limit_reached"))
-                continue
-            if errors:
-                lines = [{"start": e.start, "end": e.end} for e in errors]
-                partial.append({"file": path, "lines": lines})
-            else:
-                parsed += 1
-    skipped = sorted([*tree.skipped, *unread], key=lambda s: (s.path, s.reason))
-    return {
-        "tool": {"name": "ownertrace", "version": __version__},
-        "parsed_files": parsed,
-        "partially_parsed": partial,
-        "skipped": [{"path": s.path, "reason": s.reason} for s in skipped],
-    }
+def _scan(tree: SourceTree, args: argparse.Namespace) -> int:
+    outputs = [p for p in (args.json, args.csv, args.html) if p is not None]
+    for path in outputs:
+        if path.exists() and not args.force:
+            return _fail(f"{path} exists, use --force to replace it")
+        if path.resolve().is_relative_to(tree.root):
+            return _fail(f"{path} is inside the scanned tree, which is never written to")
+    files = [f for suffix in LANGUAGES.values() for f in tree.files(suffix)]
+    try:
+        routes = load_noir(args.routes, files)
+    except RoutesError as error:
+        return _fail(str(error))
+    if not routes:
+        return _fail("the route file lists no endpoints")
+    with SourceParser() as parser:
+        result = analyze(tree, routes, parser)
+    try:
+        if args.json:
+            args.json.write_text(json.dumps(document(result), indent=2) + "\n", encoding="utf-8")
+        if args.csv:
+            # The byte order mark makes Excel read the file as UTF-8.
+            args.csv.write_text(csv_report.render(result), encoding="utf-8-sig", newline="")
+        if args.html:
+            page = html_report.render(result)
+            args.html.write_text(page, encoding="utf-8")
+    except OSError as error:
+        return _fail(f"cannot write the report: {error}")
+    _summary(result)
+    for path in outputs:
+        print(f"Wrote {_printable(str(path))}")
+    return 0
 
 
-def _print_text(result: dict[str, Any]) -> None:
-    print(f"Parsed: {result['parsed_files']}")
-    print(f"Partially parsed: {len(result['partially_parsed'])}")
-    for item in result["partially_parsed"]:
-        for lines in item["lines"]:
-            print(f"  {_printable(item['file'])}:{lines['start']}-{lines['end']}")
-    print(f"Skipped: {len(result['skipped'])}")
-    for item in result["skipped"]:
-        print(f"  {_printable(item['path'])} ({item['reason']})")
+def _summary(result: Result) -> None:
+    supported = [r for r in result.rows if r.framework in _SUPPORTED]
+    print(f"Endpoints: {len(result.rows)}, analyzed: {len(supported)}")
+    access = Counter(r.auth_status for r in supported)
+    print("Access:    " + ", ".join(f"{s.value} {access[s]}" for s in AuthStatus if access[s]))
+    owned = Counter(r.ownership for r in supported)
+    print("Ownership: " + ", ".join(f"{s.value} {owned[s]}" for s in OwnershipStatus if owned[s]))
+    review = [
+        r
+        for r in supported
+        if r.ownership is OwnershipStatus.NOT_FOUND
+        and r.auth_status in (AuthStatus.AUTHENTICATED, AuthStatus.NO_CHECK_FOUND)
+    ]
+    if review:
+        print("Should be reviewed first, no ownership check found:")
+        for row in review[:20]:
+            print("  " + _printable(f"{row.method} {row.path}  {row.file}:{row.line}"))
+        if len(review) > 20:
+            print(f"  and {len(review) - 20} more")
+    unread = len(result.skipped) + len(result.partially_parsed)
+    if unread:
+        print(f"Files not read or only partly parsed: {unread}")
+    for note in result.notes:
+        print(f"Note: {_printable(note)}")
+
+
+_SUPPORTED = {"spring", "fastapi", "nestjs"}
+
+
+def _check(tree: SourceTree, args: argparse.Namespace) -> int:
+    result = Result([], 0, [], [])
+    with SourceParser() as parser:
+        for language in LANGUAGES:
+            project = load(tree, language, parser)
+            result.parsed_files += project.parsed_files
+            result.partially_parsed += project.partially_parsed
+            result.skipped += project.skipped
+    result.skipped = sorted({*result.skipped, *tree.skipped}, key=lambda s: (s.path, s.reason))
+    if args.json:
+        # ensure_ascii keeps control characters and lone surrogates out of the terminal.
+        print(json.dumps(document(result)["coverage"], indent=2, ensure_ascii=True))
+        return 0
+    print(f"Parsed: {result.parsed_files}")
+    print(f"Partially parsed: {len(result.partially_parsed)}")
+    for path, ranges in result.partially_parsed:
+        for lines in ranges:
+            print(f"  {_printable(path)}:{lines.start}-{lines.end}")
+    print(f"Skipped: {len(result.skipped)}")
+    for item in result.skipped:
+        print(f"  {_printable(item.path)} ({item.reason})")
+    return 0
+
+
+def _fail(message: str) -> int:
+    print(f"ownertrace: {_printable(message)}", file=sys.stderr)
+    return 2
 
 
 def _printable(text: str) -> str:

@@ -1,0 +1,374 @@
+"""Spring rules and ownership, with the reasons a result can be UNKNOWN."""
+
+import pytest
+from conftest import Analyze
+
+from ownertrace.core.model import AuthStatus as Auth
+from ownertrace.core.model import OwnershipStatus as Own
+from ownertrace.core.model import Row
+
+ROOT = "src/main/java/app/"
+CONFIG = """
+package app;
+@Configuration @EnableMethodSecurity
+class SecurityConfig {{
+  @Bean SecurityFilterChain chain(HttpSecurity http) throws Exception {{
+    http.authorizeHttpRequests(a -> a
+      {rules});
+    return http.build();
+  }}
+}}
+"""
+SIGNED_IN = CONFIG.format(rules=".anyRequest().authenticated()")
+REPOSITORY = """
+package app;
+interface OrderRepository extends JpaRepository<Order, Long> {
+  Optional<Order> findByIdAndOwnerId(Long id, Long ownerId);
+  boolean existsByIdAndOwnerId(Long id, Long ownerId);
+  @Query("select o from Order o where o.id = :id") Order load(@Param("id") Long id, @Param("u") Long u);
+  @Query("select o from Order o where o.id = :id and o.owner.id = :u")
+  Order loadOwn(@Param("id") Long id, @Param("u") Long u);
+}
+"""
+ORDER = """
+package app;
+class Order {
+  private Long id; private User owner; private String name;
+  boolean belongsTo(User user) { return owner.getId().equals(user.getId()); }
+}
+"""
+USER = "package app;\nclass User { private Long id; private boolean admin; }\n"
+
+
+def controller(body: str, annotation: str = "", extra: str = "") -> str:
+    return f"""
+package app;
+@RestController
+class OrderController {{
+  private final OrderRepository repo; private final OrderService service;
+  {annotation}
+  @GetMapping("/orders/{{id}}")
+  Object find(@PathVariable Long id, @AuthenticationPrincipal User me) {{
+    {body}
+  }}
+  {extra}
+}}
+"""
+
+
+def spring(
+    run: Analyze, files: dict[str, str], path: str = "/orders/{id}", method: str = "GET"
+) -> Row:
+    base = {
+        "Security.java": SIGNED_IN,
+        "Repo.java": REPOSITORY,
+        "Order.java": ORDER,
+        "User.java": USER,
+    }
+    merged = {ROOT + name: text for name, text in {**base, **files}.items()}
+    return run(merged, "java_spring", "OrderController.find", method, path)
+
+
+def access(run: Analyze, rules: str, path: str = "/orders/{id}", method: str = "GET") -> Row:
+    files = {"Security.java": CONFIG.format(rules=rules), "C.java": controller("return null;")}
+    return spring(run, files, path, method)
+
+
+# Filter rules
+
+
+@pytest.mark.parametrize(
+    ("rules", "expected", "roles"),
+    [
+        (
+            '.requestMatchers("/orders/**").permitAll().anyRequest().authenticated()',
+            Auth.PUBLIC,
+            "",
+        ),
+        (".anyRequest().authenticated()", Auth.AUTHENTICATED, ""),
+        ('.anyRequest().hasAnyRole("A", "B")', Auth.ROLE_BASED, "A OR B"),
+        ('.requestMatchers("/x").permitAll()', Auth.DENIED, ""),
+        # First match wins, even when a later pattern is more specific.
+        (
+            '.requestMatchers("/orders/**").authenticated().requestMatchers("/orders/{id}").hasRole("A")',
+            Auth.AUTHENTICATED,
+            "",
+        ),
+        (
+            '.requestMatchers(HttpMethod.POST, "/**").permitAll().anyRequest().denyAll()',
+            Auth.DENIED,
+            "",
+        ),
+        (
+            ".anyRequest().access(\"hasRole('A') and hasAuthority('b')\")",
+            Auth.ROLE_BASED,
+            "A AND b",
+        ),
+        # The matcher cannot be read, and the next rule says something else.
+        (".requestMatchers(custom()).permitAll().anyRequest().authenticated()", Auth.UNKNOWN, ""),
+        # The matcher cannot be read, but it makes no difference.
+        (
+            ".requestMatchers(custom()).authenticated().anyRequest().authenticated()",
+            Auth.AUTHENTICATED,
+            "",
+        ),
+        (".anyRequest().access(custom())", Auth.UNKNOWN, ""),
+    ],
+)
+def test_filter_rules(run: Analyze, rules: str, expected: Auth, roles: str) -> None:
+    row = access(run, rules)
+    assert (row.auth_status, row.roles) == (expected, roles)
+    assert row.auth_evidence
+    assert expected is not Auth.UNKNOWN or row.reasons
+
+
+def test_a_rule_for_some_values_of_the_path_is_mentioned(run: Analyze) -> None:
+    row = access(run, '.requestMatchers("/orders/export").permitAll().anyRequest().authenticated()')
+    assert row.auth_status is Auth.AUTHENTICATED
+    assert any("some values" in r for r in row.reasons)
+
+
+def test_legacy_rules_leave_unmatched_requests_open(run: Analyze) -> None:
+    config = """
+    package app;
+    class Web extends WebSecurityConfigurerAdapter {
+      protected void configure(HttpSecurity http) throws Exception {
+        http.csrf().disable().authorizeRequests().antMatchers("/admin/**").hasRole("ADMIN").and().formLogin();
+      }
+    }
+    """
+    row = spring(run, {"Security.java": config, "C.java": controller("return null;")})
+    assert row.auth_status is Auth.PUBLIC
+
+
+CHAINS = """
+package app;
+class Config {{
+  @Bean {first} SecurityFilterChain a(HttpSecurity http) throws Exception {{
+    return http.securityMatcher("/orders/**").authorizeHttpRequests(r -> r.anyRequest().hasRole("A")).build();
+  }}
+  @Bean {second} SecurityFilterChain b(HttpSecurity http) throws Exception {{
+    return http.authorizeHttpRequests(r -> r.anyRequest().permitAll()).build();
+  }}
+}}
+"""
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("@Order(1)", "@Order(2)", Auth.ROLE_BASED),
+        ("@Order(2)", "@Order(1)", Auth.PUBLIC),
+        ("", "", Auth.UNKNOWN),
+        ('@Order(1) @Profile("dev")', "@Order(2)", Auth.UNKNOWN),
+    ],
+)
+def test_several_chains(run: Analyze, first: str, second: str, expected: Auth) -> None:
+    config = CHAINS.format(first=first, second=second)
+    row = spring(run, {"Security.java": config, "C.java": controller("return null;")})
+    assert row.auth_status is expected
+
+
+def test_context_path_is_not_part_of_the_pattern(run: Analyze, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    (tmp_path / "src/main/resources").mkdir(parents=True)
+    (tmp_path / "src/main/resources/application.yml").write_text(
+        "server:\n  servlet:\n    context-path: ${P:/shop}\n"
+    )
+    rules = '.requestMatchers("/orders/**").permitAll().anyRequest().authenticated()'
+    assert access(run, rules, "/shop/orders/{id}").auth_status is Auth.PUBLIC
+
+
+def test_without_spring_security(run: Analyze, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    files = {"Security.java": "package app;", "C.java": controller("return null;")}
+    assert spring(run, files).auth_status is Auth.NO_CHECK_FOUND
+    (tmp_path / "pom.xml").write_text("<artifactId>spring-boot-starter-security</artifactId>")
+    row = spring(run, files)
+    assert (row.auth_status, row.auth_evidence[0].file) == (Auth.AUTHENTICATED, "pom.xml")
+
+
+def test_custom_interceptor_makes_a_missing_check_unknown(run: Analyze) -> None:
+    hook = """
+    package app;
+    class LoginInterceptor implements HandlerInterceptor {
+      public boolean preHandle(HttpServletRequest q, HttpServletResponse s, Object h) {
+        s.sendError(401); return false;
+      }
+    }
+    """
+    files = {
+        "Security.java": "package app;",
+        "Hook.java": hook,
+        "C.java": controller("return null;"),
+    }
+    row = spring(run, files)
+    assert row.auth_status is Auth.UNKNOWN and "LoginInterceptor" in " ".join(row.reasons)
+
+
+# Method security
+
+
+@pytest.mark.parametrize(
+    ("annotation", "expected", "roles"),
+    [
+        ("@PreAuthorize(\"hasRole('A') or hasRole('B')\")", Auth.ROLE_BASED, "A OR B"),
+        ("@PreAuthorize(Rules.ADMIN)", Auth.ROLE_BASED, "ADMIN"),
+        ("@AdminOnly", Auth.ROLE_BASED, "ADMIN"),
+        ('@PreAuthorize("permitAll()")', Auth.AUTHENTICATED, ""),
+        ('@PreAuthorize("denyAll()")', Auth.DENIED, ""),
+        ('@PreAuthorize("@missing.allowed(#id)")', Auth.UNKNOWN, ""),
+        ('@PreAuthorize("not valid (")', Auth.UNKNOWN, ""),
+        # Off by default, so the annotation has no effect.
+        ('@Secured("ROLE_A")', Auth.UNKNOWN, "ROLE_A"),
+    ],
+)
+def test_method_annotations(run: Analyze, annotation: str, expected: Auth, roles: str) -> None:
+    extra = {
+        "Rules.java": 'package app; class Rules { static final String ADMIN = "hasRole(\'" + "ADMIN\')"; }',
+        "AdminOnly.java": "package app; @PreAuthorize(Rules.ADMIN) @interface AdminOnly {}",
+    }
+    row = spring(run, {**extra, "C.java": controller("return null;", annotation)})
+    assert row.auth_status is expected
+    if expected is not Auth.UNKNOWN:
+        assert row.roles == roles
+
+
+def test_annotations_without_enabled_method_security(run: Analyze) -> None:
+    config = SIGNED_IN.replace("@EnableMethodSecurity", "")
+    text = controller("return null;", "@PreAuthorize(\"hasRole('A')\")")
+    row = spring(run, {"Security.java": config, "C.java": text})
+    assert row.auth_status is Auth.UNKNOWN
+    assert "method security is enabled" in " ".join(row.reasons)
+
+
+# Ownership
+
+GUARD = """
+package app;
+@Component("guard")
+class Guard {
+  private OrderRepository repo;
+  public boolean owns(Long id, Authentication auth) { return repo.existsByIdAndOwnerId(id, auth.getName()); }
+  public boolean anyone(Long id) { return true; }
+}
+"""
+SERVICE = """
+package app;
+class OrderService {
+  private OrderRepository repo; private Mystery mystery;
+  Order checked(Long id, User me) {
+    Order order = repo.findById(id).orElseThrow();
+    if (!order.belongsTo(me)) { throw new AccessDeniedException("no"); }
+    return order;
+  }
+  Order unchecked(Long id, User me) { log.info("read {}", me.getId()); return repo.findById(id).orElseThrow(); }
+}
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("return repo.findById(id).orElseThrow();", Own.NOT_FOUND),
+        ("return repo.findByIdAndOwnerId(id, me.getId()).orElseThrow();", Own.FOUND),
+        ("return service.checked(id, me);", Own.FOUND),
+        ("return service.unchecked(id, me);", Own.NOT_FOUND),
+        ("return repo.loadOwn(id, me.getId());", Own.FOUND),
+        # The user is a parameter of the query, but WHERE does not use it.
+        ("return repo.load(id, me.getId());", Own.NOT_FOUND),
+        (
+            "if (!repo.existsByIdAndOwnerId(id, me.getId())) throw new E(); return repo.findById(id);",
+            Own.FOUND,
+        ),
+        # The answer is ignored.
+        ("repo.existsByIdAndOwnerId(id, me.getId()); return repo.findById(id);", Own.UNKNOWN),
+        (
+            "Order o = repo.findById(id).get(); boolean mine = o.belongsTo(me); log.info(mine); return o;",
+            Own.UNKNOWN,
+        ),
+        (
+            "Order o = repo.findById(id).get(); if (me.isAdmin() || o.belongsTo(me)) return o; throw new E();",
+            Own.FOUND,
+        ),
+        # Keeps the owner out, protects nobody else.
+        (
+            "Order o = repo.findById(id).get(); if (o.belongsTo(me)) throw new E(); return o;",
+            Own.NOT_FOUND,
+        ),
+        ("return repo.findById(id).filter(o -> o.belongsTo(me)).orElseThrow();", Own.FOUND),
+        ("Order o = repo.findById(id).get(); return o.belongsTo(me) ? o : null;", Own.FOUND),
+        # The new object mixes user and ID, which filters nothing.
+        ("return repo.findByName(new Note(id, me));", Own.NOT_FOUND),
+        ("if (me.isAdmin()) return repo.findById(id); throw new E();", Own.NOT_FOUND),
+        ("Assert.isTrue(id.equals(me.getId())); return repo.findById(id);", Own.FOUND),
+        ("return repo.findById(id).get() == null ? null : me;", Own.NOT_FOUND),
+    ],
+)
+def test_ownership_in_code(run: Analyze, body: str, expected: Own) -> None:
+    row = spring(run, {"S.java": SERVICE, "C.java": controller(body)})
+    assert row.ownership is expected, (row.reasons, row.ownership_evidence)
+    assert [p.label for p in row.id_params] == ["path:id"]
+    if expected is Own.FOUND:
+        assert row.ownership_evidence
+    else:
+        assert row.reasons
+
+
+@pytest.mark.parametrize(
+    ("expression", "auth", "expected"),
+    [
+        ("#id == principal.id", Auth.AUTHENTICATED, Own.FOUND),
+        ("hasRole('ADMIN') or #id == authentication.principal.id", Auth.AUTHENTICATED, Own.FOUND),
+        ("@guard.owns(#id, authentication)", Auth.AUTHENTICATED, Own.FOUND),
+        ("@guard.anyone(#id)", Auth.UNKNOWN, Own.UNKNOWN),
+        ("hasPermission(#id, 'read')", Auth.UNKNOWN, Own.UNKNOWN),
+        ("hasRole('ADMIN')", Auth.ROLE_BASED, Own.NOT_FOUND),
+    ],
+)
+def test_ownership_in_expressions(run: Analyze, expression: str, auth: Auth, expected: Own) -> None:
+    text = controller("return repo.findById(id);", f'@PreAuthorize("{expression}")')
+    row = spring(run, {"Guard.java": GUARD, "C.java": text})
+    assert (row.auth_status, row.ownership) == (auth, expected), row.reasons
+
+
+def test_post_authorize_sees_the_returned_object(run: Analyze) -> None:
+    mark = '@PostAuthorize("returnObject.owner.id == principal.id")'
+    text = controller("return repo.findById(id).get();", mark)
+    assert spring(run, {"C.java": text}).ownership is Own.FOUND
+
+
+def test_two_implementations_are_not_guessed(run: Analyze) -> None:
+    files = {
+        "OrderService.java": "package app; interface OrderService { Order get(Long id, User me); }",
+        "A.java": "package app; class A implements OrderService { public Order get(Long id, User me) { return null; } }",
+        "B.java": "package app; class B implements OrderService { public Order get(Long id, User me) { return null; } }",
+        "C.java": controller("return service.get(id, me);"),
+    }
+    row = spring(run, files)
+    assert row.ownership is Own.UNKNOWN and "several implementations" in " ".join(row.reasons)
+
+
+def test_syntax_error_in_the_handler_is_unknown(run: Analyze) -> None:
+    row = spring(run, {"C.java": controller("return repo.findById(id) if (;")})
+    assert (row.auth_status, row.ownership) == (Auth.UNKNOWN, Own.UNKNOWN)
+
+
+def test_body_fields_are_object_ids(run: Analyze) -> None:
+    text = """
+    package app;
+    record Transfer(Long orderId, String note) {}
+    @RestController class OrderController {
+      OrderRepository repo;
+      @PostMapping("/transfer") void find(@RequestBody Transfer t) { repo.findById(t.orderId()); }
+    }
+    """
+    row = spring(run, {"C.java": text}, "/transfer", "POST")
+    assert [p.label for p in row.id_params] == ["body:orderId"]
+    assert row.ownership is Own.NOT_FOUND
+
+
+def test_no_object_id(run: Analyze) -> None:
+    text = """
+    package app;
+    @RestController class OrderController { @GetMapping("/ping") String find() { return ""; } }
+    """
+    assert spring(run, {"C.java": text}, "/ping").ownership is Own.NOT_APPLICABLE

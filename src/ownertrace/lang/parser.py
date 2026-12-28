@@ -1,33 +1,32 @@
-"""Thin tree-sitter wrapper that reports which lines could not be parsed.
+"""Parse Java, Python and TypeScript, reporting which lines could not be parsed.
 
 tree-sitter recovers from syntax errors and always returns a tree. That is useful for
 code that does not compile, but a recovered tree can silently miss a security rule, so
 later stages must answer UNKNOWN for anything that overlaps an error range.
 
 Error recovery can also run for a very long time or use gigabytes of memory on a file of
-a few kilobytes, and tree-sitter offers no memory limit. Each file is therefore
-parsed first in a disposable worker process. Parsing is deterministic, so a file the
-worker survives is then parsed here, where later stages can walk the tree.
+a few kilobytes, and tree-sitter offers no memory limit. Each file is therefore parsed
+first in a disposable worker process, which is killed when it exceeds a limit. Parsing is
+deterministic, so a file the worker survives is then parsed here.
 """
 
 from __future__ import annotations
 
 import subprocess  # noqa: S404 - runs only our own worker module
 import sys
-import threading
 from dataclasses import dataclass
 from types import TracebackType
 
-import tree_sitter_java
-from tree_sitter import Language, Node, Parser, Tree
+from tree_sitter import Node, Parser, Tree
 
 from ownertrace.core.model import LineRange
-from ownertrace.java.worker import DONE, READY
+from ownertrace.lang.watchdog import Watchdog
+from ownertrace.lang.worker import DONE, LANGUAGES, READY, load_language
 
-_JAVA = Language(tree_sitter_java.language())
 # -I keeps the current directory, which may be the target, off the import path.
-WORKER_COMMAND = [sys.executable, "-I", "-m", "ownertrace.java.worker"]
+WORKER_COMMAND = [sys.executable, "-I", "-m", "ownertrace.lang.worker"]
 _START_SECONDS = 30.0
+_MEMORY_BYTES = 1024 * 1024 * 1024
 
 
 class ParserLimit(Exception):
@@ -35,18 +34,20 @@ class ParserLimit(Exception):
 
 
 @dataclass(frozen=True, slots=True)
-class ParsedJava:
+class Parsed:
     source: bytes
     tree: Tree
     errors: tuple[LineRange, ...]
 
 
-class JavaParser:
-    def __init__(self, timeout_seconds: float = 3.0) -> None:
+class SourceParser:
+    def __init__(self, timeout_seconds: float = 3.0, memory_bytes: int = _MEMORY_BYTES) -> None:
         self._timeout = timeout_seconds
+        self._memory = memory_bytes
         self._worker: subprocess.Popen[bytes] | None = None
+        self._parsers = {name: Parser(load_language(name)) for name in LANGUAGES}
 
-    def __enter__(self) -> JavaParser:
+    def __enter__(self) -> SourceParser:
         return self
 
     def __exit__(
@@ -57,18 +58,21 @@ class JavaParser:
     ) -> None:
         self._stop()
 
-    def parse(self, source: bytes) -> ParsedJava:
+    def parse(self, source: bytes, language: str = "java") -> Parsed:
         reused = self._worker is not None
         # Memory left over from earlier files must not decide this one, so a failure in a
         # reused worker is confirmed in a fresh one.
-        if not self._survives(source) and not (reused and self._survives(source)):
+        if not self._survives(source, language) and not (
+            reused and self._survives(source, language)
+        ):
             raise ParserLimit
-        tree = Parser(_JAVA).parse(source)
-        return ParsedJava(source, tree, _error_ranges(tree.root_node))
+        tree = self._parsers[language].parse(source)
+        return Parsed(source, tree, _error_ranges(tree.root_node))
 
-    def _survives(self, source: bytes) -> bool:
+    def _survives(self, source: bytes, language: str) -> bool:
         worker = self._worker or self._start()
-        reply = _exchange(worker, len(source).to_bytes(4, "big") + source, self._timeout)
+        request = bytes([LANGUAGES.index(language)]) + len(source).to_bytes(4, "big") + source
+        reply = _exchange(worker, request, self._timeout, self._memory)
         if reply == DONE:
             return True
         self._stop()
@@ -81,7 +85,7 @@ class JavaParser:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
-        if _exchange(self._worker, b"", _START_SECONDS) != READY:
+        if _exchange(self._worker, b"", _START_SECONDS, _MEMORY_BYTES) != READY:
             self._stop()
             raise RuntimeError("the parser worker did not start")
         return self._worker
@@ -93,21 +97,20 @@ class JavaParser:
             self._worker = None
 
 
-def _exchange(worker: subprocess.Popen[bytes], request: bytes, timeout: float) -> bytes:
+def _exchange(
+    worker: subprocess.Popen[bytes], request: bytes, timeout: float, memory: int
+) -> bytes:
     """Send a request and read a one-byte reply; empty if the worker died or was killed."""
     if worker.stdin is None or worker.stdout is None:
         raise RuntimeError("the parser worker has no pipes")
     # Killing the worker unblocks both the write and the read, on every platform.
-    timer = threading.Timer(timeout, worker.kill)
-    timer.start()
-    try:
-        worker.stdin.write(request)
-        worker.stdin.flush()
-        return worker.stdout.read(1)
-    except OSError:
-        return b""
-    finally:
-        timer.cancel()
+    with Watchdog(worker, timeout, memory):
+        try:
+            worker.stdin.write(request)
+            worker.stdin.flush()
+            return worker.stdout.read(1)
+        except OSError:
+            return b""
 
 
 def _error_ranges(root: Node) -> tuple[LineRange, ...]:
