@@ -26,6 +26,7 @@ from ownertrace.core.ownership import (
 from ownertrace.core.paths import Match, match
 from ownertrace.core.project import Project
 from ownertrace.core.requirement import All, Atom, Kind, Requirement, render_roles, roles, status
+from ownertrace.declared import Declared
 from ownertrace.frameworks.base import (
     add_path_ids,
     at,
@@ -106,8 +107,11 @@ class FastAPI:
     technology = "python_fastapi"
     language = "python"
 
-    def __init__(self, project: Project, tree: SourceTree) -> None:
+    def __init__(
+        self, project: Project, tree: SourceTree, declared: Declared | None = None
+    ) -> None:
         self.project = project
+        self.declared = declared or Declared()
         self._routers: dict[tuple[str, str], _Router] = {}
         self._middleware: list[Evidence] = []
         self._path = ""
@@ -133,7 +137,7 @@ class FastAPI:
         for chain in chains:
             found.append(self._combine([*chain, *declared, *self._parameter_dependencies(func)]))
         requirement = found[0]
-        required = self._requires(func)
+        required = [*self._requires(func), *self.declared.on(list(func.annotations))]
         if required:
             requirement = All((*required, *([requirement] if requirement else ())))
         if len({(status(r), render_roles(r)) for r in found}) > 1:
@@ -805,6 +809,10 @@ class FastAPI:
         self, dependency: _Dependency, seen: tuple[ir.Func, ...]
     ) -> Requirement | None:
         place = evidence(dependency.module, dependency.line)
+        text = ir.simple_name(dependency.target) if dependency.target else dependency.type
+        check = self.declared.named(text)
+        if check is not None:
+            return check.requirement(_texts(dependency.target))
         target = self.resolve(dependency)
         items: list[Requirement] = []
         if any(match(p, self._path) is not Match.NONE for p in dependency.exempt):
@@ -1096,3 +1104,12 @@ def _is_user(expr: ir.Expr, module: ir.Module) -> bool:
             and bool(re.search(r"(?i)user|account", str(key.value)))
         )
     return False
+
+
+def _texts(expr: ir.Expr | None) -> list[str]:
+    """Strings given where a declared check is used, such as Allow("order:read")."""
+    return [
+        x.value
+        for x in (ir.walk(expr) if isinstance(expr, ir.Call) else ())
+        if isinstance(x, ir.Lit) and isinstance(x.value, str)
+    ]

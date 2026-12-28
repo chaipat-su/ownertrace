@@ -23,6 +23,7 @@ from ownertrace.core.ownership import (
 from ownertrace.core.paths import Match, match
 from ownertrace.core.project import Project
 from ownertrace.core.requirement import All, AnyOf, Atom, Kind, Requirement, atoms, roles
+from ownertrace.declared import Declared
 from ownertrace.frameworks.base import (
     add_path_ids,
     at,
@@ -65,6 +66,9 @@ _PUBLIC_KEY = re.compile(r"(?i)public|skip|anonymous|no_?auth|allow_?un|bypass|o
 # A decorator, the module its names belong to, and where the controller applies it.
 _Mark = tuple[ir.Annotation, ir.Module, Evidence]
 
+# Metadata values that sound like the opposite of a role.
+_NOBODY = re.compile(r"(?i)^(public|anonymous|everyone|anyone|any|all|none|open|webhook|\\*)$")
+
 
 @dataclass(frozen=True, slots=True)
 class _Metadata:
@@ -96,8 +100,11 @@ class NestJS:
     technology = "ts_nestjs"
     language = "typescript"
 
-    def __init__(self, project: Project, tree: SourceTree) -> None:
+    def __init__(
+        self, project: Project, tree: SourceTree, declared: Declared | None = None
+    ) -> None:
         self.project = project
+        self.declared = declared or Declared()
         # Guards of the current route that decide on something other than the user.
         self._other_guards: dict[str, Evidence] = {}
         self._through: Evidence | None = None
@@ -364,8 +371,11 @@ class NestJS:
 
     def _unread_decorators(self, func: ir.Func) -> list[Requirement]:
         """A decorator such as @Protected() from a library may apply guards of its own."""
-        found: list[Requirement] = []
-        for mark, module, place in self._decorators(func):
+        marks = self._decorators(func)
+        found = self.declared.on([mark for mark, _, _ in marks])
+        for mark, module, place in marks:
+            if self.declared.named(mark.name) is not None:
+                continue
             source = self.project.import_source(module, mark.name) or ""
             if (
                 _AUTH_DECORATOR.search(mark.name)
@@ -533,6 +543,9 @@ class NestJS:
         request: Value,
     ) -> Requirement | None:
         name = ir.simple_name(expr) or ""
+        check = self.declared.named(name)
+        if check is not None:
+            return check.requirement(_texts(expr))
         if name == "AuthGuard" and isinstance(expr, ir.Call):
             return self._passport(expr, module, place)
         symbol = self.project.resolve(module, name)
@@ -660,6 +673,10 @@ class NestJS:
                 items.append(
                     Atom(Kind.UNKNOWN, f"{cls.name} reads the metadata {key!r} ({at(own)})", own)
                 )
+            elif found is not None and any(_NOBODY.match(v) for v in found.values):
+                # @Access("public"): the guard may let everybody in, or it may not.
+                why = f"{cls.name} may treat {found.values[0]!r} as open to everybody ({at(own)})"
+                return Atom(Kind.UNKNOWN, why, found.evidence)
             elif found is not None and found.values:
                 restricts = True
                 if found.through:
@@ -1080,3 +1097,12 @@ def _is_user(expr: ir.Expr, module: ir.Module) -> bool:
 
 def _raises(body: tuple[ir.Stmt, ...]) -> bool:
     return any(isinstance(s, ir.Raise) for s in ir.walk_statements(body))
+
+
+def _texts(expr: ir.Expr | None) -> list[str]:
+    """Strings given where a declared check is used, such as Allow("order:read")."""
+    return [
+        x.value
+        for x in (ir.walk(expr) if isinstance(expr, ir.Call) else ())
+        if isinstance(x, ir.Lit) and isinstance(x.value, str)
+    ]

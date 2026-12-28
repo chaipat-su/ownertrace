@@ -1,0 +1,63 @@
+name: ownertrace
+description: Report endpoints whose authorization a pull request made looser or left unchecked
+inputs:
+  source:
+    description: Directory of the application inside the repository
+    default: "."
+  base:
+    description: Commit to compare with. The default fits pull requests and pushes
+    default: "HEAD^1"
+  config:
+    description: Config file inside the repository that names access checks. Read from the base commit
+    default: ""
+  fail-on:
+    description: Kinds of changes that fail the job, such as "any". Empty means report only
+    default: ""
+outputs:
+  reports:
+    description: Directory with changes.json, changes.md and the reports of both commits
+    value: ${{ steps.compare.outputs.reports }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.13"
+    - name: Install OWASP Noir and ownertrace
+      shell: bash
+      env:
+        ACTION: ${{ github.action_path }}
+        VERSION: v1.6.0
+        SHA256: 1552dff41a1d5f2e9d51c412e49d466371b6e8d1f25bfe0591530443f40af2df
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS-$RUNNER_ARCH" != "Linux-X64" ]; then
+          echo "::error::This action needs a Linux x64 runner."
+          exit 2
+        fi
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/noir" \
+          "https://github.com/owasp-noir/noir/releases/download/$VERSION/noir-$VERSION-linux-x86_64"
+        echo "$SHA256  $RUNNER_TEMP/noir" | sha256sum --check --quiet
+        chmod +x "$RUNNER_TEMP/noir"
+        python -m venv "$RUNNER_TEMP/ownertrace-venv"
+        "$RUNNER_TEMP/ownertrace-venv/bin/pip" install --quiet "$ACTION"
+    - name: Compare the authorization of both commits
+      id: compare
+      shell: bash
+      env:
+        ACTION: ${{ github.action_path }}
+        BASE: ${{ inputs.base }}
+        SOURCE: ${{ inputs.source }}
+        CONFIG: ${{ inputs.config }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        set -euo pipefail
+        export HEAD=HEAD NOIR="$RUNNER_TEMP/noir" OUT="$RUNNER_TEMP/ownertrace"
+        export PATH="$RUNNER_TEMP/ownertrace-venv/bin:$PATH"
+        echo "reports=$OUT" >> "$GITHUB_OUTPUT"
+        code=0
+        "$ACTION/ci/compare.sh" || code=$?
+        if [ -f "$OUT/changes.md" ]; then
+          cat "$OUT/changes.md" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$code"

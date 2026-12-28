@@ -792,3 +792,40 @@ export class OrdersController {{
     }
     row = run(files, "ts_nestjs", "OrdersController.find", "GET", "/orders/:id")
     assert row.ownership is expected, row.reasons
+
+
+@pytest.mark.parametrize(
+    ("rule", "expected", "roles"),
+    [
+        ("project:read", Auth.ROLE_BASED, "project:read"),
+        ("public", Auth.UNKNOWN, ""),
+        ("anonymous", Auth.UNKNOWN, ""),
+    ],
+)
+def test_metadata_that_may_open_a_route(
+    run: Analyze, rule: str, expected: Auth, roles: str
+) -> None:
+    files = {
+        "src/orders.controller.ts": f"""
+export const Access = (rule: string) => SetMetadata('access', rule);
+export class AccessGuard implements CanActivate {{
+  constructor(private reflector: Reflector) {{}}
+  canActivate(ctx: ExecutionContext) {{
+    const rule = parse(this.reflector.get('access', ctx.getHandler()));
+    if (rule.kind === 'open') {{ return true; }}
+    const user = ctx.switchToHttp().getRequest().user;
+    if (!user || !user.permissions.includes(rule.name)) {{ throw new ForbiddenException(); }}
+    return true;
+  }}
+}}
+@UseGuards(AccessGuard)
+@Controller('orders')
+export class OrdersController {{
+  constructor(private orders: OrderRepository) {{}}
+  @Access('{rule}')
+  @Get(':id') find(@Param('id') id: string) {{ return this.orders.findById(id); }}
+}}
+""",
+    }
+    row = run(files, "ts_nestjs", "OrdersController.find", "GET", "/orders/:id")
+    assert (row.auth_status, row.roles) == (expected, roles), row.reasons

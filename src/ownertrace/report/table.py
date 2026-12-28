@@ -47,6 +47,7 @@ def document(result: Result) -> dict[str, Any]:
     """The JSON report. Evidence stays structured here, unlike in the CSV."""
     return {
         "tool": {"name": "ownertrace", "version": __version__},
+        "config": result.declared,
         "endpoints": [_endpoint(row) for row in result.rows],
         "coverage": {
             "parsed_files": result.parsed_files,

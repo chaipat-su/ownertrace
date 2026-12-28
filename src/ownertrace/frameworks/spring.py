@@ -11,6 +11,7 @@ from ownertrace.core.model import AuthStatus, Evidence, IdParam, OwnershipStatus
 from ownertrace.core.ownership import CURRENT_USER, NOTHING, Env, Tracer, Value, is_current_user
 from ownertrace.core.project import Project, nearest
 from ownertrace.core.requirement import All, AnyOf, Atom, Kind, Negation, Requirement, roles
+from ownertrace.declared import Declared
 from ownertrace.frameworks import spel
 from ownertrace.frameworks.base import (
     add_path_ids,
@@ -59,8 +60,11 @@ class Spring:
     technology = "java_spring"
     language = "java"
 
-    def __init__(self, project: Project, tree: SourceTree) -> None:
+    def __init__(
+        self, project: Project, tree: SourceTree, declared: Declared | None = None
+    ) -> None:
         self.project = project
+        self.declared = declared or Declared()
         self._read_method_security()
         self.filters = FilterChains(project, self._filter_spel)
         self._shiro = read_shiro(project)
@@ -214,7 +218,7 @@ class Spring:
         found: list[Requirement] = []
         for param in func.params:
             resolver = self._login_resolver(param, func.module)
-            if resolver is None:
+            if resolver is None or any(self.declared.named(a.name) for a in param.annotations):
                 continue
             source = "\n".join(resolver.module.lines[resolver.line - 1 : resolver.end_line])
             place = evidence(resolver.module, resolver.line)
@@ -437,9 +441,12 @@ class Spring:
 
     def _foreign_annotations(self, func: ir.Func, cls: ir.Class) -> list[Requirement]:
         """Access annotations of other libraries, such as @RequiresPermissions of Shiro."""
-        found: list[Requirement] = []
+        marks = [*func.annotations, *cls.annotations]
+        found = self.declared.on([*marks, *(a for p in func.params for a in p.annotations)])
         for holder in (func, cls):
             for mark in holder.annotations:
+                if self.declared.named(mark.name) is not None:
+                    continue
                 if (
                     _FOREIGN.search(mark.name)
                     and self.project.resolve(holder.module, mark.name) is None

@@ -51,6 +51,23 @@ four routes in round D have no check and no rule that makes them public, so `NO_
 right for them as well as `PUBLIC`. All four were `UNKNOWN` in the blind run, so the blind numbers do
 not change.
 
+A later run on all endpoints of traduora showed a mistake that the sample had missed: 13 routes
+marked `@Access('public')` were `ROLE_BASED` with the role `public`. They are `UNKNOWN` now, with that
+reason. A sample of nine endpoints does not find every problem of an application.
+
+## Comparing two commits
+
+`ci/compare.sh` was run with Noir 1.6.0 on real repositories:
+
+| Change | Result |
+| --- | --- |
+| mealie, 120 commits | nothing to review |
+| traduora, 20 commits with 15 new endpoints | 15 `unclear` |
+| newbee-mall-api, ownership check and login parameter removed by hand | both found |
+| traduora, `@Access` changed to `public` by hand | found as `unclear`, so it cannot fail a job |
+
+The GitHub Action itself has not run on GitHub yet.
+
 ## What this means
 
 On an application with a style of its own, expect many `UNKNOWN` rows, and check a few rows by hand

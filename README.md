@@ -31,6 +31,19 @@ ownertrace scan path/to/project --routes routes.json \
 Without an output option, the command prints a summary. `--force` replaces existing reports.
 `ownertrace check path/to/project` lists the files that cannot be read or parsed.
 
+## Use in a pipeline
+
+```bash
+ownertrace diff before.json after.json --markdown summary.md
+```
+
+This compares two JSON reports and lists only what a change made looser or left unchecked. It
+fails the job only if you ask for it with `--fail-on`. The repository also has a GitHub Action and a
+script for other systems that run Noir and both scans. See [docs/pipelines.md](docs/pipelines.md).
+
+If the tool does not recognize the access checks of your application, you can
+[name them in a config file](docs/pipelines.md#name-the-checks-of-your-application).
+
 ## Read the result
 
 | Column | Values |

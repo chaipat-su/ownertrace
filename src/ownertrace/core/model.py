@@ -117,3 +117,5 @@ class Result:
     partially_parsed: list[tuple[str, tuple[LineRange, ...]]]
     skipped: list[Skipped]
     notes: list[str] = field(default_factory=list)
+    # The entries of the config file, so that two reports can be compared.
+    declared: list[str] = field(default_factory=list)

@@ -12,9 +12,11 @@ from functools import lru_cache
 from pathlib import Path
 
 from ownertrace import __version__
+from ownertrace import compare as changes
 from ownertrace.analyze import analyze
 from ownertrace.core.model import SUPPORTED, AuthStatus, OwnershipStatus, Result
 from ownertrace.core.project import LANGUAGES, load
+from ownertrace.declared import ConfigError, Declared, load_declared
 from ownertrace.io.reader import Limits, SourceTree, UnsafePath
 from ownertrace.lang.parser import SourceParser
 from ownertrace.report import csv_report, html_report
@@ -24,6 +26,8 @@ from ownertrace.routes.noir import RoutesError, load_noir
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _arguments().parse_args(argv)
+    if args.command == "diff":
+        return _diff(args)
     try:
         tree = SourceTree(args.path, Limits(max_file_bytes=args.max_file_bytes))
     except (OSError, ValueError, RuntimeError) as error:
@@ -49,14 +53,41 @@ def _arguments() -> argparse.ArgumentParser:
         metavar="FILE",
         help='endpoint list from OWASP Noir: "noir scan PATH -f json -o FILE"',
     )
+    scan.add_argument(
+        "--config",
+        type=Path,
+        metavar="FILE",
+        help="YAML file that names access checks of the application",
+    )
     scan.add_argument("--json", type=Path, metavar="FILE", help="write the JSON report")
     scan.add_argument("--csv", type=Path, metavar="FILE", help="write the CSV report")
     scan.add_argument("--html", type=Path, metavar="FILE", help="write the HTML report")
+    scan.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="write an empty report if the route file lists no endpoints",
+    )
     scan.add_argument("--force", action="store_true", help="replace existing report files")
 
     check = commands.add_parser("check", help="report which source files can be read and parsed")
     check.add_argument("path", type=Path, help="root of the source tree")
     check.add_argument("--json", action="store_true", help="print JSON")
+
+    diff = commands.add_parser(
+        "diff", help="compare two JSON reports and list what a change made worse"
+    )
+    diff.add_argument("base", type=Path, help="JSON report from before the change")
+    diff.add_argument("head", type=Path, help="JSON report from after the change")
+    diff.add_argument("--json", type=Path, metavar="FILE", help="write the changes as JSON")
+    diff.add_argument("--markdown", type=Path, metavar="FILE", help="write a summary for a job")
+    diff.add_argument("--force", action="store_true", help="replace existing files")
+    diff.add_argument(
+        "--fail-on",
+        type=_kinds,
+        default=frozenset(),
+        metavar="KINDS",
+        help=f'exit with 1 for these changes: "any" or a list of {", ".join(changes.FAILING)}',
+    )
 
     for command in (scan, check):
         command.add_argument(
@@ -67,6 +98,16 @@ def _arguments() -> argparse.ArgumentParser:
             help="skip larger files (default: %(default)s)",
         )
     return parser
+
+
+def _kinds(value: str) -> frozenset[str]:
+    names = frozenset(v.strip() for v in value.split(",") if v.strip())
+    if names == {"any"}:
+        return frozenset(changes.FAILING)
+    unknown = names - set(changes.FAILING)
+    if unknown:
+        raise argparse.ArgumentTypeError(f"unknown kind {sorted(unknown)[0]!r}")
+    return names
 
 
 def _positive(value: str) -> int:
@@ -83,15 +124,21 @@ def _scan(tree: SourceTree, args: argparse.Namespace) -> int:
             return _fail(f"{path} exists, use --force to replace it")
         if path.resolve().is_relative_to(tree.root):
             return _fail(f"{path} is inside the scanned tree, which is never written to")
+    declared = Declared()
+    if args.config:
+        try:
+            declared = load_declared(args.config)
+        except ConfigError as error:
+            return _fail(str(error))
     files = [f for suffix in LANGUAGES.values() for f in tree.files(suffix)]
     try:
         routes = load_noir(args.routes, files)
     except RoutesError as error:
         return _fail(str(error))
-    if not routes:
+    if not routes and not args.allow_empty:
         return _fail("the route file lists no endpoints")
     with SourceParser() as parser:
-        result = analyze(tree, routes, parser)
+        result = analyze(tree, routes, parser, declared)
     try:
         if args.json:
             args.json.write_text(json.dumps(document(result), indent=2) + "\n", encoding="utf-8")
@@ -107,6 +154,34 @@ def _scan(tree: SourceTree, args: argparse.Namespace) -> int:
     for path in outputs:
         print(f"Wrote {_printable(str(path))}")
     return 0
+
+
+def _diff(args: argparse.Namespace) -> int:
+    outputs = [p for p in (args.json, args.markdown) if p is not None]
+    for path in outputs:
+        if path.exists() and not args.force:
+            return _fail(f"{path} exists, use --force to replace it")
+    try:
+        found = changes.compare(changes.load_report(args.base), changes.load_report(args.head))
+    except changes.ReportError as error:
+        return _fail(str(error))
+    try:
+        if args.json:
+            text = json.dumps(changes.as_document(found), indent=2) + "\n"
+            args.json.write_text(text, encoding="utf-8")
+        if args.markdown:
+            args.markdown.write_text(changes.as_markdown(found), encoding="utf-8")
+    except OSError as error:
+        return _fail(f"cannot write the report: {error}")
+    print(f"Endpoints: {found.added} new, {found.removed} removed")
+    for item in found.findings:
+        e = item.endpoint
+        print(_printable(f"{item.kind}: {e.method} {e.path}  {item.detail}  {e.file}:{e.line}"))
+    if not found.findings:
+        print("Nothing to review was found in this change.")
+    for note in found.notes:
+        print(f"Note: {_printable(note)}")
+    return 1 if changes.failing(found, args.fail_on) else 0
 
 
 def _snippets(tree: SourceTree, around: int = 3) -> html_report.Snippet:

@@ -10,6 +10,7 @@ import pytest
 
 from ownertrace.analyze import analyze
 from ownertrace.core.model import Route, Row
+from ownertrace.declared import Declared
 from ownertrace.io.reader import SourceTree
 from ownertrace.lang.parser import SourceParser
 
@@ -24,7 +25,14 @@ def source_parser() -> Iterator[SourceParser]:
 
 @pytest.fixture
 def run(tmp_path: Path, source_parser: SourceParser) -> Analyze:
-    def call(files: dict[str, str], technology: str, handler: str, method: str, path: str) -> Row:
+    def call(
+        files: dict[str, str],
+        technology: str,
+        handler: str,
+        method: str,
+        path: str,
+        declared: Declared | None = None,
+    ) -> Row:
         for name, text in files.items():
             target = tmp_path / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -38,6 +46,6 @@ def run(tmp_path: Path, source_parser: SourceParser) -> Analyze:
             and ("class" in text or "def" in text)
         )
         route = Route(method, path, technology, handler, file, line)
-        return analyze(SourceTree(tmp_path), [route], source_parser).rows[0]
+        return analyze(SourceTree(tmp_path), [route], source_parser, declared).rows[0]
 
     return call
