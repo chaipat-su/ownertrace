@@ -37,6 +37,10 @@ _SECURITY = _PRE_POST | _JSR250 | {"Secured"}
 _BUILD_FILES = ("pom.xml", "build.gradle", "build.gradle.kts")
 _WEB_HOOKS = {"HandlerInterceptor", "HandlerInterceptorAdapter", "Filter", "OncePerRequestFilter",
               "GenericFilterBean", "AsyncHandlerInterceptor"}  # fmt: skip
+_FOREIGN = re.compile(
+    r"^(Requires(Roles?|Permissions?|Authentication|User|Guest|Login)|SaCheck\w+|SaIgnore|"
+    r"(Check|Has|Pre|Need|Require)\w*(Permissions?|Perms?|Auth|Login|Roles?))$"
+)
 _APPLICATIONS = {"SpringBootApplication", "EnableAutoConfiguration"}
 _AUTH_WORDS = re.compile(
     r"(?i)unauthorized|forbidden|\b40[13]\b|sendError|authenticat|permission|token"
@@ -98,6 +102,7 @@ class Spring:
         tracer.finish(returned)
         method_rule = self._method_requirement(row, func, cls, args, returned, tracer)
         parts = [r for r in (requirement, method_rule) if r is not None]
+        parts += self._foreign_annotations(func, cls)
         set_auth(row, All(tuple(parts)) if len(parts) > 1 else (parts[0] if parts else None))
         if row.auth_status is AuthStatus.NO_CHECK_FOUND:
             self._explain_missing(row, func)
@@ -315,6 +320,20 @@ class Spring:
                 )
             found.append(made)
         return All(tuple(found)) if found else None
+
+    def _foreign_annotations(self, func: ir.Func, cls: ir.Class) -> list[Requirement]:
+        """Access annotations of other libraries, such as @RequiresPermissions of Shiro."""
+        found: list[Requirement] = []
+        for holder in (func, cls):
+            for mark in holder.annotations:
+                if (
+                    _FOREIGN.search(mark.name)
+                    and self.project.resolve(holder.module, mark.name) is None
+                ):
+                    place = evidence(holder.module, mark.line)
+                    why = f"@{mark.name} is not supported ({place.file}:{place.line})"
+                    found.append(Atom(Kind.UNKNOWN, why, place))
+        return found
 
     def _enabled(self, name: str) -> bool:
         if name in _PRE_POST:

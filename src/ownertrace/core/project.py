@@ -6,6 +6,7 @@ more than one answer remains, the caller is told so and must not pick one.
 
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 from collections import defaultdict
@@ -27,6 +28,8 @@ _TEST_FILES = re.compile(r"(^test_.*\.py|_test\.py|^conftest\.py|\.(spec|test|e2
 _WRAPPERS = re.compile(r"[A-Za-z_][\w.]*")
 
 Symbol = ir.Class | ir.Func | ir.Module
+# Directory, text before and after the "*" of an import path, and where it points.
+Alias = tuple[str, str, str, tuple[str, ...]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +45,7 @@ class Project:
     modules: dict[str, ir.Module]
     partially_parsed: list[tuple[str, tuple[LineRange, ...]]] = field(default_factory=list)
     skipped: list[Skipped] = field(default_factory=list)
+    aliases: list[Alias] = field(default_factory=list)
     _classes: dict[str, list[ir.Class]] = field(default_factory=lambda: defaultdict(list))
     _stems: dict[str, list[ir.Module]] = field(default_factory=lambda: defaultdict(list))
     _subclasses: dict[int, list[ir.Class]] = field(default_factory=lambda: defaultdict(list))
@@ -145,10 +149,19 @@ class Project:
                     base = posixpath.dirname(base)
                 return self._files(posixpath.join(base, *parts))
             return self._suffix(module, "/".join(parts))
+        source = re.sub(r"\.(js|ts|tsx|mjs)$", "", source)
         if source.startswith("."):
             return self._files(
                 posixpath.normpath(posixpath.join(posixpath.dirname(module.path), source))
             )
+        for base, before, after, targets in self.aliases:
+            if source.startswith(before) and source.endswith(after) and _inside(module.path, base):
+                middle = source[len(before) : len(source) - len(after)]
+                for target in targets:
+                    path = posixpath.normpath(posixpath.join(base, target.replace("*", middle)))
+                    hits = self._files(re.sub(r"\.(js|ts|tsx|mjs)$", "", path))
+                    if hits:
+                        return hits
         found = self._suffix(module, source)
         if not found and source[:1] in "@~#" and "/" in source:
             found = self._suffix(module, source.partition("/")[2])
@@ -287,6 +300,12 @@ class Project:
                 target_expr = expr.obj
                 if name in ("name", "value", "toString", "id") and isinstance(target_expr, ir.Attr):
                     return self.strings(module, target_expr, depth + 1)
+                if isinstance(target_expr, ir.Name):
+                    place = self.variable(module, target_expr.id)
+                    if place is not None and isinstance(place[1], ir.Dict):
+                        # export const permissions = { readOrder: "order:read" }
+                        entry = next((v for k, v in place[1].items if k == name), None)
+                        return self.strings(place[0], entry, depth + 1)
                 owner_name = ir.simple_name(target_expr)
                 owner_symbol = self.resolve(module, owner_name) if owner_name else None
                 return self._member(owner_symbol, name, depth)
@@ -296,6 +315,17 @@ class Project:
                 return self.strings(module, ir.Other("array", args, expr.line), depth + 1)
             case ir.Call(func=ir.Name(id="String" | "str" | "list" | "set"), args=(only,)):
                 return self.strings(module, only, depth + 1)
+        return None
+
+    def variable(self, module: ir.Module, name: str) -> tuple[ir.Module, ir.Expr] | None:
+        """The module-level constant a name refers to, and the file that defines it."""
+        if name in module.variables:
+            return module, module.variables[name]
+        found = module.imports.get(name)
+        if found is not None and found.name and self.language != "java":
+            for target in self.modules_for(module, found.source):
+                if found.name in target.variables:
+                    return target, target.variables[found.name]
         return None
 
     def _member(self, owner: Symbol | None, name: str, depth: int) -> list[str] | None:
@@ -313,6 +343,37 @@ class Project:
         if found is None and any("Enum" in b for b in owner.base_names()):
             return [name]
         return found
+
+
+def _inside(path: str, folder: str) -> bool:
+    return folder in ("", ".") or path.startswith(folder + "/")
+
+
+def _aliases(tree: SourceTree) -> list[Alias]:
+    """compilerOptions.paths of every tsconfig, nearest folder first."""
+    found: list[Alias] = []
+    for path in tree.files(".json"):
+        if not re.match(r"(ts|js)config[\w.-]*\.json$", path.rpartition("/")[2]):
+            continue
+        try:
+            text = tree.read(path).decode("utf-8", "replace")
+            options = json.loads(_strict(text))["compilerOptions"]
+            folder = posixpath.dirname(path)
+            base = posixpath.normpath(posixpath.join(folder, options.get("baseUrl") or "."))
+            for key, targets in options["paths"].items():
+                before, star, after = key.partition("*")
+                if not all(isinstance(t, str) for t in targets) or not (star or before):
+                    continue
+                found.append((base, before, after, tuple(targets)))
+        except (UnsafePath, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            continue
+    return sorted(found, key=lambda a: (-len(a[0]), -len(a[1])))
+
+
+def _strict(text: str) -> str:
+    """tsconfig files allow comments and trailing commas."""
+    tokens = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/|,(?=\s*[}\]])', re.S)
+    return tokens.sub(lambda m: m[0] if m[0].startswith('"') else "", text)
 
 
 def load(tree: SourceTree, language: str, parser: SourceParser) -> Project:
@@ -336,7 +397,8 @@ def load(tree: SourceTree, language: str, parser: SourceParser) -> Project:
             continue
         if parsed.errors:
             partial.append((path, parsed.errors))
-    return Project(language, modules, partial, unread)
+    aliases = _aliases(tree) if language == "typescript" else []
+    return Project(language, modules, partial, unread, aliases)
 
 
 def is_test(path: str) -> bool:

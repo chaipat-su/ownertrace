@@ -44,7 +44,21 @@ _NOT_AUTH = re.compile(
     r"(?i)throttl|rate|csrf|captcha|recaptcha|feature|cache|maintenance|validation"
 )
 _LOGIN = re.compile(r"(?i)user|jwt|token|session|authorization|passport|cookie|api_?key")
+_AUTH_DECORATOR = re.compile(
+    r"(?i)^(?!api)(auth(?!or)|.*(guard|roles?$|permission|polic(y|ies)|protected|secured|public$))"
+)
+_USER_FIELDS = ("user", "userId", "user_id", "currentUser", "currentUserId")
+_CLIENT_FIELDS = {"body", "params", "param", "query", "headers", "header", "cookies", "url", "raw"}
+# Calls that only fetch the request or the metadata.
+_NEUTRAL_CALLS = re.compile(
+    r"^(getRequest|getArgs?|getArgByIndex|getHandler|getClass|getType|getContext|switchTo\w+|"
+    r"create|get|getAll|getAllAndOverride|getAllAndMerge|HttpException|\w*Exception)$"
+)
 _PUBLIC_KEY = re.compile(r"(?i)public|skip|anonymous|no_?auth|allow_?un|bypass|open")
+
+
+# A decorator, the module its names belong to, and where the controller applies it.
+_Mark = tuple[ir.Annotation, ir.Module, Evidence]
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +68,8 @@ class _Metadata:
     values: tuple[str, ...]
     flag: bool
     evidence: Evidence
+    # The value is not a constant that this tool can read.
+    unread: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +89,9 @@ class NestJS:
 
     def __init__(self, project: Project, tree: SourceTree) -> None:
         self.project = project
-        self._global: list[tuple[ir.Expr, ir.Module, int]] = []
+        # Guards of the current route that decide on something other than the user.
+        self._other_guards: dict[str, Evidence] = {}
+        self._global: list[tuple[ir.Expr, ir.Module, Evidence]] = []
         self._middleware: list[_Applied] = []
         self._read_modules()
 
@@ -94,14 +112,20 @@ class NestJS:
         args = {p.name: self._bind(p, func, variables, ids, request) for p in func.params}
 
         items: list[Requirement] = self._middleware_rules(row, route, func)
-        for expr, module, line in self._guards(func):
-            made = self._guard(expr, module, line, func, tracer, request)
+        self._other_guards.clear()
+        for expr, module, place in self._guards(func):
+            made = self._guard(expr, module, place, func, tracer, request)
             if made is not None:
                 items.append(made)
+        items += self._unread_decorators(func)
         requirement = None if not items else items[0] if len(items) == 1 else All(tuple(items))
         set_auth(row, requirement)
         if row.auth_status is AuthStatus.NO_CHECK_FOUND:
             row.review("no guard or authentication middleware applies to this route")
+            for name, place in self._other_guards.items():
+                row.review(
+                    f"{name} can reject requests, but it does not test the user ({at(place)})"
+                )
         elif row.auth_status is AuthStatus.AUTHENTICATED:
             self._explain_inline(row, func)
 
@@ -131,7 +155,9 @@ class NestJS:
                     if not isinstance(expr, ir.Call) or not isinstance(expr.func, ir.Attr):
                         continue
                     if expr.func.name == "useGlobalGuards":
-                        self._global += [(a, module, expr.line) for a in expr.args]
+                        self._global += [
+                            (a, module, evidence(module, expr.line)) for a in expr.args
+                        ]
                     elif expr.func.name == "forRoutes":
                         self._read_middleware(expr, module)
 
@@ -144,7 +170,7 @@ class NestJS:
                 continue
             target = entry.get("useClass") or entry.get("useExisting") or entry.get("useFactory")
             if target is not None:
-                self._global.append((target, module, item.line))
+                self._global.append((target, module, evidence(module, item.line)))
 
     def _read_middleware(self, call: ir.Call, module: ir.Module) -> None:
         excluded: list[ir.Expr] = []
@@ -256,98 +282,148 @@ class NestJS:
 
     # Guards
 
-    def _guards(self, func: ir.Func) -> list[tuple[ir.Expr, ir.Module, int]]:
+    def _guards(self, func: ir.Func) -> list[tuple[ir.Expr, ir.Module, Evidence]]:
         found = list(self._global)
-        for marks, module in self._decorators(func):
-            for mark in marks:
-                if mark.name == "UseGuards":
-                    found += [(a, module, mark.line) for a in mark.args]
+        for mark, module, place in self._decorators(func):
+            if mark.name == "UseGuards":
+                found += [(a, module, place) for a in mark.args]
         return found
 
-    def _decorators(self, func: ir.Func) -> list[tuple[list[ir.Annotation], ir.Module]]:
+    def _decorators(self, func: ir.Func) -> list[_Mark]:
         """Decorators of the method, then of the controller, with composed ones expanded."""
-        found = [(self._expanded(func.annotations, func.module, 0), func.module)]
+        found = self._expanded(func.annotations, func.module)
         for cls in self.project.ancestry(func.owner) if func.owner else []:
-            found.append((self._expanded(cls.annotations, cls.module, 0), cls.module))
+            found += self._expanded(cls.annotations, cls.module)
         return found
 
     def _expanded(
-        self, marks: tuple[ir.Annotation, ...], module: ir.Module, depth: int
-    ) -> list[ir.Annotation]:
+        self,
+        marks: tuple[ir.Annotation, ...],
+        module: ir.Module,
+        origin: Evidence | None = None,
+        depth: int = 0,
+    ) -> list[_Mark]:
         """@Auth("admin") that returns applyDecorators(Roles(...), UseGuards(...))."""
-        found: list[ir.Annotation] = []
+        found: list[_Mark] = []
         for mark in marks:
-            found.append(mark)
+            place = origin or evidence(module, mark.line)
+            found.append((mark, module, place))
             maker = self.project.resolve(module, mark.name) if depth < 4 else None
             if not isinstance(maker, ir.Func):
                 continue
-            given = [t for a in mark.args for t in self.project.strings(module, a) or []]
+            env = _arguments(maker, tuple(self._settled(a, module) for a in mark.args))
             for expr in ir.walk(maker.body or ()):
                 if not isinstance(expr, ir.Call) or ir.simple_name(expr.func) != "applyDecorators":
                     continue
-                inner = []
-                for item in expr.args:
-                    if not isinstance(item, ir.Call):
-                        continue
-                    name = ir.simple_name(item.func) or ""
-                    args = item.args
-                    if (
-                        name != "UseGuards"
-                        and given
-                        and not all(self.project.strings(maker.module, a) for a in args)
-                    ):
-                        # Roles(...roles): the values come from the outer decorator.
-                        args = tuple(ir.Lit(t, mark.line) for t in given)
-                    inner.append(ir.Annotation(name, args, (), mark.line, item))
-                found += self._expanded(tuple(inner), maker.module, depth + 1)
+                inner = [
+                    ir.Annotation(
+                        ir.simple_name(item.func) or "",
+                        tuple(_substitute(a, env) for a in item.args),
+                        (),
+                        mark.line,
+                        item,
+                    )
+                    for item in expr.args
+                    if isinstance(item, ir.Call)
+                ]
+                found += self._expanded(tuple(inner), maker.module, place, depth + 1)
+        return found
+
+    def _settled(self, expr: ir.Expr, module: ir.Module) -> ir.Expr:
+        """Constants as literals, so that they keep their meaning in another module."""
+        texts = self.project.strings(module, expr)
+        if texts is None:
+            return expr
+        items = tuple(ir.Lit(t, expr.line) for t in texts)
+        single = isinstance(expr, (ir.Lit, ir.Name, ir.Attr, ir.Binary)) and len(items) == 1
+        return items[0] if single else ir.Other("array", items, expr.line)
+
+    def _unread_decorators(self, func: ir.Func) -> list[Requirement]:
+        """A decorator such as @Protected() from a library may apply guards of its own."""
+        found: list[Requirement] = []
+        for mark, module, place in self._decorators(func):
+            source = self.project.import_source(module, mark.name) or ""
+            if (
+                _AUTH_DECORATOR.search(mark.name)
+                and self.project.resolve(module, mark.name) is None
+                and self._variable(mark.name, module) is None
+                and not source.startswith("@nestjs/")
+                and mark.name not in ("UseGuards", "SetMetadata")
+            ):
+                why = f"the decorator @{mark.name} is not in the source tree ({at(place)})"
+                found.append(Atom(Kind.UNKNOWN, why, place))
         return found
 
     def _metadata(self, func: ir.Func) -> dict[str, _Metadata]:
         found: dict[str, _Metadata] = {}
-        for marks, module in self._decorators(func):
-            for mark in marks:
-                made = self._set_metadata(mark, module)
-                if made is not None:
-                    # The method overrides the class, as with getAllAndOverride.
-                    found.setdefault(made[0], made[1])
+        for mark, module, place in self._decorators(func):
+            made = self._set_metadata(mark, module, place)
+            if made is not None:
+                # The method overrides the class, as with getAllAndOverride.
+                found.setdefault(made[0], made[1])
         return found
 
-    def _set_metadata(self, mark: ir.Annotation, module: ir.Module) -> tuple[str, _Metadata] | None:
-        place = evidence(module, mark.line)
+    def _set_metadata(
+        self, mark: ir.Annotation, module: ir.Module, place: Evidence
+    ) -> tuple[str, _Metadata] | None:
         if mark.name == "SetMetadata" and mark.args:
             key = self._key(mark.args[0], module)
-            values = [t for a in mark.args[1:] for t in self.project.strings(module, a) or []]
-            flag = any(isinstance(a, ir.Lit) and a.value is True for a in mark.args[1:])
-            return (key, _Metadata(tuple(values), flag, place)) if key else None
+            return (key, self._value(mark.args[1:], module, place)) if key else None
         maker = self.project.resolve(module, mark.name)
         source: ir.Module | None = None
         calls: list[ir.Expr] = []
+        settled = tuple(self._settled(a, module) for a in mark.args)
+        env: dict[str, ir.Expr] = {}
         if isinstance(maker, ir.Func):
             source, calls = maker.module, list(ir.walk(maker.body or ()))
+            env = _arguments(maker, settled)
         else:
             variable = self._variable(mark.name, module)
             if variable is not None:
                 source, value = variable
                 calls = list(ir.walk(value))
-        given = tuple(t for a in mark.args for t in self.project.strings(module, a) or [])
         for expr in calls:
             if not isinstance(expr, ir.Call) or source is None:
                 continue
             name = ir.simple_name(expr.func)
             if name == "SetMetadata" and expr.args:
                 key = self._key(expr.args[0], source)
-                fixed = [t for a in expr.args[1:] for t in self.project.strings(source, a) or []]
-                flag = any(isinstance(a, ir.Lit) and a.value is True for a in expr.args[1:])
-                return (key, _Metadata(given or tuple(fixed), flag, place)) if key else None
+                values = tuple(_substitute(a, env) for a in expr.args[1:])
+                if settled and not isinstance(maker, ir.Func):
+                    values = settled  # const Roles = (...roles) => SetMetadata("roles", roles)
+                return (key, self._value(values, source, place)) if key else None
             if name == "createDecorator":
-                flag = not mark.args or any(
-                    isinstance(a, ir.Lit) and a.value is True for a in mark.args
-                )
-                return mark.name, _Metadata(given, flag, place)
+                key = self._decorator_key(expr, source) or mark.name
+                if not settled:
+                    return key, _Metadata((), True, place)
+                return key, self._value(settled, source, place)
+        return None
+
+    def _value(self, args: tuple[ir.Expr, ...], module: ir.Module, place: Evidence) -> _Metadata:
+        constants = [a for a in args if isinstance(a, ir.Lit) and not isinstance(a.value, str)]
+        texts = [self.project.strings(module, a) for a in args if a not in constants]
+        return _Metadata(
+            tuple(t for found in texts for t in found or []),
+            any(a.value is True for a in constants),
+            place,
+            any(found is None for found in texts),
+        )
+
+    def _decorator_key(self, call: ir.Call, module: ir.Module) -> str | None:
+        """Reflector.createDecorator({ key: "roles" })"""
+        for arg in call.args:
+            if isinstance(arg, ir.Dict):
+                value = next((v for k, v in arg.items if k == "key"), None)
+                return next(iter(self.project.strings(module, value) or []), None)
         return None
 
     def _key(self, expr: ir.Expr, module: ir.Module) -> str:
         found = self.project.strings(module, expr)
+        variable = self._variable(expr.id, module) if isinstance(expr, ir.Name) else None
+        if variable is not None and isinstance(variable[1], ir.Call):
+            if ir.simple_name(variable[1].func) == "createDecorator":
+                key = self._decorator_key(variable[1], variable[0])
+                found = [key] if key else None
         return found[0] if found else ir.simple_name(expr) or ""
 
     def _variable(self, name: str, module: ir.Module) -> tuple[ir.Module, ir.Expr] | None:
@@ -369,12 +445,11 @@ class NestJS:
         self,
         expr: ir.Expr,
         module: ir.Module,
-        line: int,
+        place: Evidence,
         handler: ir.Func,
         tracer: Tracer,
         request: Value,
     ) -> Requirement | None:
-        place = evidence(module, line)
         name = ir.simple_name(expr) or ""
         if name == "AuthGuard" and isinstance(expr, ir.Call):
             return self._passport(expr, module, place)
@@ -384,7 +459,8 @@ class NestJS:
             # RoleGuard("admin") returns a mixin class.
             if isinstance(expr, ir.Call):
                 given = tuple(t for a in expr.args for t in self.project.strings(module, a) or [])
-            return self._mixin(symbol, given, place)
+            args = expr.args if isinstance(expr, ir.Call) else ()
+            return self._mixin(symbol, args, given, place)
         if not isinstance(symbol, ir.Class):
             if _NOT_AUTH.search(name):
                 return None
@@ -427,7 +503,22 @@ class NestJS:
             not in "\n".join(cls.module.lines[handle.line - 1 : handle.end_line])
         )
 
-    def _mixin(self, maker: ir.Func, given: tuple[str, ...], place: Evidence) -> Requirement | None:
+    def _mixin(
+        self, maker: ir.Func, args: tuple[ir.Expr, ...], given: tuple[str, ...], place: Evidence
+    ) -> Requirement | None:
+        for stmt in ir.walk_statements(maker.body or ()):
+            value = stmt.value if isinstance(stmt, ir.Return) else None
+            if not isinstance(value, ir.Call) or not isinstance(value.func, ir.Name):
+                continue
+            origin = maker.module.imports.get(value.func.id)
+            if origin is not None and origin.name == "AuthGuard" and "passport" in origin.source:
+                opened = any(
+                    k and _PUBLIC_KEY.search(k) and isinstance(v, ir.Lit) and v.value is True
+                    for a in args
+                    if isinstance(a, ir.Dict)
+                    for k, v in a.items
+                )
+                return None if opened else self._passport(value, maker.module, place)
         lines = maker.module.lines[maker.line - 1 : maker.end_line]
         source = "\n".join(lines)
         if "canActivate" in source and given and re.search(r"(?i)role|permission|scope", source):
@@ -452,9 +543,16 @@ class NestJS:
         metadata = self._metadata(handler)
         items: list[Requirement] = [] if parent is None else [parent]
         restricts = False
+        if parent is None and not self._reads_identity(cls):
+            self._other_guards.setdefault(cls.name, place)
+            return None
         for key in self._keys(cls):
             found = metadata.get(key)
-            if found is not None and (found.flag and not found.values):
+            if found is not None and found.unread:
+                why = f"the value of the metadata {key!r} cannot be read ({at(found.evidence)})"
+                items.append(Atom(Kind.UNKNOWN, why, found.evidence))
+                restricts = True
+            elif found is not None and (found.flag and not found.values):
                 if _PUBLIC_KEY.search(key):
                     return Atom(Kind.PUBLIC, "", found.evidence)
                 items.append(
@@ -468,7 +566,7 @@ class NestJS:
                     )
                 else:
                     items.append(roles(list(found.values), found.evidence))
-            elif found is None and not _PUBLIC_KEY.search(key):
+            elif not _PUBLIC_KEY.search(key):
                 restricts = True  # A role guard lets a route without roles through.
         # Guards such as OwnerGuard compare the object with the user.
         value = tracer.call(method, Value(cls=cls), {p.name: request for p in method.params[:1]})
@@ -503,6 +601,23 @@ class NestJS:
             return None
         return self._with_guard(items, place)
 
+    def _reads_identity(self, cls: ir.Class) -> bool:
+        """False for a guard on, for example, the HTTP method: it says nothing about users."""
+        for method in cls.methods:
+            for expr in ir.walk(method.body or ()):
+                name = ir.simple_name(expr) or ""
+                if isinstance(expr, ir.Attr | ir.Name) and _LOGIN.search(name):
+                    return True
+                if isinstance(expr, ir.Lit) and _LOGIN.search(str(expr.value)):
+                    return True
+                if isinstance(expr, ir.Call) and not _NEUTRAL_CALLS.match(name):
+                    given = " ".join(ir.text(a) for a in expr.args)
+                    if re.search(r"(?i)\b(context|ctx|request|req)\b", given):
+                        return True
+                    if "this." in ir.text(expr.func) and "reflector" not in ir.text(expr.func):
+                        return True
+        return False
+
     def _with_guard(self, items: list[Requirement], place: Evidence) -> Requirement:
         """Point to the @UseGuards line as well, without changing the meaning."""
         neutral = Atom(Kind.PUBLIC, "", place)
@@ -535,7 +650,15 @@ class NestJS:
 
     def _request(self, variables: list[str], ids: list[IdParam]) -> Value:
         """The Express request, whose user is filled in by authentication."""
-        return compound([("user", CURRENT_USER), ("params", self._params(variables))])
+        # Empty parts keep the path parameters out of every other property.
+        rest = ("headers", "query", "body", "cookies", "session", "ip", "url", "method")
+        return compound(
+            [
+                ("user", CURRENT_USER),
+                ("params", self._params(variables)),
+                *((name, NOTHING) for name in rest),
+            ]
+        )
 
     def _params(self, variables: list[str]) -> Value:
         return compound(
@@ -552,7 +675,7 @@ class NestJS:
     ) -> Value:
         module = func.module
         cls = self.project.type_class(module, param.type)
-        for mark in param.annotations:
+        for mark in (self._parameter_decorator(a, module) for a in param.annotations):
             key = (
                 next(iter(self.project.strings(module, mark.args[0]) or []), None)
                 if mark.args
@@ -580,7 +703,26 @@ class NestJS:
                 return request
             if self._is_principal(mark, module):
                 return Value(frozenset({"user"}), cls=cls)
+            if self._server_context(mark, module):
+                # A guard put this object on the request. Its user fields are server-side.
+                return compound(((n, CURRENT_USER) for n in _USER_FIELDS), cls=cls)
         return Value(cls=cls)
+
+    def _parameter_decorator(self, mark: ir.Annotation, module: ir.Module) -> ir.Annotation:
+        """@UUIDParam("id") that returns Param("id", new ParseUUIDPipe())."""
+        maker = self.project.resolve(module, mark.name)
+        if not isinstance(maker, ir.Func):
+            return mark
+        for stmt in ir.walk_statements(maker.body or ()):
+            value = stmt.value if isinstance(stmt, ir.Return) else None
+            if isinstance(value, ir.Call) and ir.simple_name(value.func) in (
+                "Param",
+                "Query",
+                "Body",
+            ):
+                args = tuple(_substitute(a, _arguments(maker, mark.args)) for a in value.args)
+                return ir.Annotation(ir.simple_name(value.func) or "", args, (), mark.line, value)
+        return mark
 
     def _object(self, cls: ir.Class | None, source: str, ids: list[IdParam]) -> Value:
         found: list[IdParam] = []
@@ -597,8 +739,28 @@ class NestJS:
         ids.append(param)
         return Value(frozenset({param.label}))
 
+    def _server_context(self, mark: ir.Annotation, module: ir.Module) -> bool:
+        """A decorator that returns a request property which the client cannot send."""
+        maker = self.project.resolve(module, mark.name)
+        variable = self._variable(mark.name, module)
+        body = maker.body or () if isinstance(maker, ir.Func) else ()
+        found = list(ir.walk(variable[1]) if variable is not None else ir.walk(body))
+        if not any(ir.simple_name(e) == "createParamDecorator" for e in found):
+            return False
+        names = {ir.simple_name(e) for e in found}
+        reads = any(
+            isinstance(e, ir.Attr) and re.search(r"(?i)request\(.*\)", ir.text(e.obj))
+            for e in found
+        ) or bool(re.search(r"(?i)getRequest", " ".join(n for n in names if n)))
+        return reads and not _CLIENT_FIELDS.intersection(n.lower() for n in names if n)
+
     def _is_principal(self, mark: ir.Annotation, module: ir.Module) -> bool:
         """createParamDecorator((data, ctx) => ctx.switchToHttp().getRequest().user)"""
+        maker = self.project.resolve(module, mark.name)
+        if isinstance(maker, ir.Func):
+            found = list(ir.walk(maker.body or ()))
+            if any(ir.simple_name(e) == "createParamDecorator" for e in found):
+                return any(_is_user(e, maker.module) for e in found)
         variable = self._variable(mark.name, module)
         if variable is not None and ir.simple_name(variable[1]) == "createParamDecorator":
             return any(_is_user(e, variable[0]) for e in ir.walk(variable[1]))
@@ -608,6 +770,48 @@ class NestJS:
             "GetUser",
             "AuthUser",
         )
+
+
+def _arguments(maker: ir.Func, args: tuple[ir.Expr, ...]) -> dict[str, ir.Expr]:
+    """Parameters and local constants of a decorator function, with the given arguments."""
+    env: dict[str, ir.Expr] = {}
+    source = maker.module.lines[maker.line - 1 : maker.line + len(maker.params) + 1]
+    for index, param in enumerate(maker.params):
+        if f"...{param.name}" in "\n".join(source):
+            env[param.name] = ir.Other("array", args[index:], maker.line)
+        elif index < len(args):
+            env[param.name] = args[index]
+        else:
+            env[param.name] = param.default or ir.Lit(None, param.line)
+    for stmt in maker.body or ():
+        if isinstance(stmt, ir.Assign) and isinstance(stmt.target, ir.Name):
+            env[stmt.target.id] = _substitute(stmt.value, env)
+    return env
+
+
+def _substitute(expr: ir.Expr, env: dict[str, ir.Expr], depth: int = 0) -> ir.Expr:
+    if depth > 20:
+        return expr
+    match expr:
+        case ir.Name() if expr.id in env:
+            return env[expr.id]
+        case ir.Attr():
+            owner = _substitute(expr.obj, env, depth + 1)
+            if isinstance(owner, ir.Dict):
+                return next((v for k, v in owner.items if k == expr.name), ir.Lit(None, expr.line))
+            if isinstance(owner, ir.Lit) and owner.value is None:
+                return owner
+            return ir.Attr(owner, expr.name, expr.line)
+        case ir.Call():
+            args = tuple(_substitute(a, env, depth + 1) for a in expr.args)
+            return ir.Call(expr.func, args, expr.line, expr.kwargs, expr.is_new)
+        case ir.Dict():
+            items = tuple((k, _substitute(v, env, depth + 1)) for k, v in expr.items)
+            return ir.Dict(items, expr.line)
+        case ir.Other():
+            children = tuple(_substitute(c, env, depth + 1) for c in expr.children)
+            return ir.Other("array" if "spread" in expr.kind else expr.kind, children, expr.line)
+    return expr
 
 
 def _rejects(func: ir.Func, project: Project) -> bool:

@@ -181,3 +181,178 @@ def test_ownership_in_a_guard(run: Analyze) -> None:
     row = nest(run, "@UseGuards(JwtAuthGuard, OwnerGuard)")
     assert (row.auth_status, row.ownership) == (Auth.AUTHENTICATED, Own.FOUND)
     assert row.ownership_evidence[0].file == "src/guards.ts"
+
+
+COMPOSED = """
+import { Reflector, applyDecorators, createParamDecorator, Param, UseGuards } from '@nestjs/common';
+import { AuthGuard as PassportGuard, type IAuthGuard } from '@nestjs/passport';
+import { AuthUserInterceptor } from './interceptor.ts';
+export const Roles = Reflector.createDecorator<string[]>({ key: 'roles' });
+export function JwtGuard(options?: { public: boolean }) {
+  const strategies = ['jwt'];
+  if (options?.public) { strategies.push('public'); }
+  return PassportGuard(strategies);
+}
+export class RolesGuard {
+  constructor(private reflector: Reflector) {}
+  canActivate(context) {
+    const roles = this.reflector.get(Roles, context.getHandler());
+    if (!roles?.length) { return true; }
+    return roles.includes(context.switchToHttp().getRequest().user.role);
+  }
+}
+export function Auth(roles: string[] = [], options?: { public: boolean }) {
+  const isPublic = options?.public;
+  return applyDecorators(Roles(roles), UseGuards(JwtGuard({ public: isPublic }), RolesGuard));
+}
+export function AuthUser() {
+  return createParamDecorator((_d, ctx) => ctx.switchToHttp().getRequest().user)();
+}
+export function UUIDParam(name: string) { return Param(name, new ParseUUIDPipe()); }
+"""
+
+
+@pytest.mark.parametrize(
+    ("mark", "expected", "roles"),
+    [
+        ("@Auth([Role.User])", Auth.ROLE_BASED, "user"),
+        ("@Auth([Role.User, Role.Admin])", Auth.ROLE_BASED, "user OR admin"),
+        ("@Auth([])", Auth.AUTHENTICATED, ""),
+        ("@Auth([], { public: true })", Auth.NO_CHECK_FOUND, ""),
+    ],
+)
+def test_composed_decorators(run: Analyze, mark: str, expected: Auth, roles: str) -> None:
+    files = {
+        "src/http.decorators.ts": COMPOSED,
+        "src/role.ts": "export enum Role { User = 'user', Admin = 'admin' }",
+        "src/orders.controller.ts": f"""
+import {{ Controller, Get }} from '@nestjs/common';
+import {{ Role }} from './role.ts';
+import {{ Auth, AuthUser, UUIDParam }} from './http.decorators.js';
+@Controller('orders')
+export class OrdersController {{
+  constructor(private repo: Repository<Order>) {{}}
+  {mark}
+  @Get(':id')
+  async find(@UUIDParam('id') id: string, @AuthUser() user: User) {{
+    const order = await this.repo.createQueryBuilder('o').where('o.id = :id', {{ id }}).getOne();
+    if (order.userId !== user.id) {{ throw new ForbiddenException(); }}
+    return order;
+  }}
+}}
+""",
+    }
+    row = run(files, "ts_nestjs", "OrdersController.find", "GET", "/orders/:id")
+    assert (row.auth_status, row.roles) == (expected, roles), row.reasons
+    assert row.ownership is Own.FOUND, row.reasons
+    # The evidence is the line where the controller applies the decorator.
+    for place in row.auth_evidence[:1]:
+        assert (place.file, place.text) == ("src/orders.controller.ts", mark)
+
+
+def test_an_access_decorator_from_a_library_is_unknown(run: Analyze) -> None:
+    files = {
+        "src/orders.controller.ts": """
+import { Controller, Get, Param } from '@nestjs/common';
+import { Protected } from 'some-iam';
+@Controller('orders')
+export class OrdersController {
+  @Protected()
+  @Get(':id')
+  find(@Param('id') id: string) { return null; }
+}
+"""
+    }
+    row = run(files, "ts_nestjs", "OrdersController.find", "GET", "/orders/:id")
+    assert row.auth_status is Auth.UNKNOWN
+    assert any("@Protected" in r for r in row.reasons)
+
+
+def workspace(run: Analyze, guard: str, handler: str, marks: str = "") -> Row:
+    files = {
+        "tsconfig.base.json": """{
+  // comments and trailing commas are allowed here
+  "compilerOptions": { "paths": { "@shop/api/*": ["./apps/api/src/*"], "@shop/common/*": ["./libs/common/src/lib/*"], } },
+}""",
+        "libs/common/src/lib/permissions.ts": """
+export const permissions = { readOrder: 'order:read' } as const;
+""",
+        "apps/api/src/guards/permission.guard.ts": f"""
+import {{ SetMetadata, createParamDecorator }} from '@nestjs/common';
+export const KEY = 'permission';
+export function HasPermission(value: string) {{ return SetMetadata(KEY, value); }}
+export const Tenant = createParamDecorator((data, ctx) => {{
+  const {{ tenant }} = getRequest(ctx);
+  return tenant;
+}});
+export class PermissionGuard {{
+  constructor(private reflector: Reflector) {{}}
+  canActivate(context) {{ {guard} }}
+}}
+""",
+        "apps/api/src/orders.controller.ts": f"""
+import {{ Controller, Get, Param }} from '@nestjs/common';
+import {{ AuthGuard }} from '@nestjs/passport';
+import {{ HasPermission, PermissionGuard, Tenant }} from '@shop/api/guards/permission.guard';
+import {{ permissions }} from '@shop/common/permissions';
+@Controller('orders')
+export class OrdersController {{
+  constructor(private prisma: PrismaService) {{}}
+  @Get(':id') {marks}
+  async find(@Tenant() {{ userId }}: TenantContext, @Param('id') id: string) {{ {handler} }}
+  private load({{ id, userId }}: {{ id: string; userId: string }}) {{
+    const where: Where = {{ id }};
+    where.userId = userId;
+    return this.prisma.order.findFirst({{ where }});
+  }}
+}}
+""",
+    }
+    return run(files, "ts_nestjs", "OrdersController.find", "GET", "/orders/:id")
+
+
+PERMISSION = """
+    const { user } = context.switchToHttp().getRequest();
+    const wanted = this.reflector.get(KEY, context.getHandler());
+    if (!wanted) { return true; }
+    if (!user.permissions.includes(wanted)) { throw new ForbiddenException(); }
+    return true;
+"""
+
+
+def test_path_aliases_constant_objects_and_destructured_parameters(run: Analyze) -> None:
+    marks = "@HasPermission(permissions.readOrder) @UseGuards(AuthGuard('jwt'), PermissionGuard)"
+    row = workspace(run, PERMISSION, "return this.load({ id, userId });", marks)
+    assert (row.auth_status, row.roles) == (Auth.ROLE_BASED, "order:read"), row.reasons
+    assert row.ownership is Own.FOUND, row.reasons
+
+
+def test_metadata_that_cannot_be_read_is_unknown(run: Analyze) -> None:
+    marks = "@HasPermission(computed()) @UseGuards(AuthGuard('jwt'), PermissionGuard)"
+    row = workspace(run, PERMISSION, "return null;", marks)
+    assert row.auth_status is Auth.UNKNOWN
+    assert any("metadata" in r for r in row.reasons)
+
+
+def test_a_guard_that_ignores_the_user_is_not_authentication(run: Analyze) -> None:
+    guard = """
+    const request = context.switchToHttp().getRequest();
+    if (request.method === 'GET') { return true; }
+    throw new HttpException('read only', 403);
+    """
+    row = workspace(run, guard, "return this.load({ id, userId });", "@UseGuards(PermissionGuard)")
+    assert row.auth_status is Auth.NO_CHECK_FOUND
+    assert any("does not test the user" in r for r in row.reasons)
+
+
+def test_a_header_lookup_in_a_guard_is_not_credited_to_the_path_id(run: Analyze) -> None:
+    guard = """
+    const request = context.switchToHttp().getRequest();
+    request.tenant = this.prisma.access.findFirst({
+      where: { granteeId: request.user.id, id: request.headers['x-tenant'] } });
+    if (!request.tenant) { throw new ForbiddenException(); }
+    return true;
+    """
+    body = "return this.prisma.order.findFirst({ where: { id } });"
+    row = workspace(run, guard, body, "@UseGuards(AuthGuard('jwt'), PermissionGuard)")
+    assert row.ownership is Own.NOT_FOUND, row.ownership_evidence

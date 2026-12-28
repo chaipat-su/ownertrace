@@ -169,7 +169,7 @@ class _TypeScript(Lowering):
         return ir.Func(
             name=name or self.text(node.child_by_field_name("name")),
             params=self._params(node),
-            body=self._body(body) if body else None,
+            body=(*self._unpacked(node), *self._body(body)) if body else None,
             annotations=decorators,
             returns=self._type(node.child_by_field_name("return_type")),
             line=start,
@@ -199,6 +199,16 @@ class _TypeScript(Lowering):
                 )
             )
         return tuple(found)
+
+    def _unpacked(self, node: Node) -> list[ir.Stmt]:
+        """find({ id, userId }) starts with id = p.id; userId = p.userId."""
+        found: list[ir.Stmt] = []
+        for p in named(node.child_by_field_name("parameters")):
+            pattern = p.child_by_field_name("pattern")
+            if pattern is not None and pattern.type == "object_pattern":
+                at = line(p)
+                found += self._bind(pattern, ir.Name(self.text(pattern), at), at, None)
+        return found
 
     def _type(self, node: Node | None) -> str | None:
         return self.text(node).lstrip(": ") or None
@@ -297,6 +307,11 @@ class _TypeScript(Lowering):
                 inner = item.child_by_field_name("value")
                 if key and inner is not None:
                     found += self._bind(inner, ir.Attr(value, key, at), at, None)
+            elif item.type == "object_assignment_pattern":
+                left = item.child_by_field_name("left")
+                if left is not None:
+                    name = self.text(left)
+                    found.append(ir.Assign(ir.Name(name, at), ir.Attr(value, name, at), at))
             else:
                 found.append(ir.Assign(self.expr(next(iter(named(item)), item)), value, at))
         return found
@@ -374,7 +389,7 @@ class _TypeScript(Lowering):
                 return ir.Other("assignment", (self.expr(field("right")),), at)
             case "arrow_function" | "function_expression" | "function":
                 names = tuple(p.name for p in self._params(node))
-                return ir.Lambda(names, self._body(field("body")), at)
+                return ir.Lambda(names, (*self._unpacked(node), *self._body(field("body"))), at)
             case "object":
                 items: list[tuple[str | None, ir.Expr]] = []
                 for item in named(node):

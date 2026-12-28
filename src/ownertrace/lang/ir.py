@@ -178,6 +178,12 @@ class Func:
     broken: bool = False
     functions: dict[str, Func] = field(default_factory=dict, repr=False)
 
+    def nested(self) -> Iterator[Func]:
+        """This function and every named function inside it."""
+        yield self
+        for inner in self.functions.values():
+            yield from inner.nested()
+
     @property
     def qualified(self) -> str:
         return f"{self.owner.name}.{self.name}" if self.owner else self.name
@@ -266,6 +272,27 @@ def children(expr: Expr) -> tuple[Expr, ...]:
         case Other():
             return expr.children
     return ()
+
+
+def substitute(expr: Expr, env: dict[str, Expr]) -> Expr:
+    """Replace names by the expressions they stand for, one level deep."""
+    match expr:
+        case Name():
+            return env.get(expr.id, expr)
+        case Attr():
+            return Attr(substitute(expr.obj, env), expr.name, expr.line)
+        case Call():
+            args = tuple(substitute(a, env) for a in expr.args)
+            kwargs = tuple((k, substitute(v, env)) for k, v in expr.kwargs)
+            return Call(substitute(expr.func, env), args, expr.line, kwargs, expr.is_new)
+        case Binary():
+            left, right = substitute(expr.left, env), substitute(expr.right, env)
+            return Binary(expr.op, left, right, expr.line)
+        case Not():
+            return Not(substitute(expr.value, env), expr.line)
+        case Other():
+            return Other(expr.kind, tuple(substitute(c, env) for c in expr.children), expr.line)
+    return expr
 
 
 def statement_exprs(stmt: Stmt) -> tuple[Expr, ...]:

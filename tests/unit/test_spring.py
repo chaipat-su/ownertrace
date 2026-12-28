@@ -372,3 +372,26 @@ def test_no_object_id(run: Analyze) -> None:
     @RestController class OrderController { @GetMapping("/ping") String find() { return ""; } }
     """
     assert spring(run, {"C.java": text}, "/ping").ownership is Own.NOT_APPLICABLE
+
+
+def test_a_relation_query_after_the_load_does_not_protect_the_object(run: Analyze) -> None:
+    body = """
+    Order order = repo.findById(id).orElseThrow();
+    Vote mine = null;
+    if (me != null) { mine = votes.findByUserIdAndOrderId(me.getId(), id); }
+    return new View(order, mine != null ? mine.getChoice() : null);
+    """
+    votes = "package app; interface VoteRepository extends JpaRepository<Vote, Long> { Vote findByUserIdAndOrderId(Long u, Long o); }"
+    text = controller(body).replace(
+        "private final OrderService service;",
+        "private final OrderService service; private final VoteRepository votes;",
+    )
+    row = spring(run, {"C.java": text, "Votes.java": votes})
+    assert row.ownership is not Own.FOUND, row.ownership_evidence
+
+
+def test_access_annotations_of_other_libraries_are_unknown(run: Analyze) -> None:
+    text = controller("return null;", '@RequiresPermissions("order:read")')
+    row = spring(run, {"C.java": text})
+    assert row.auth_status is Auth.UNKNOWN
+    assert any("@RequiresPermissions" in r for r in row.reasons)

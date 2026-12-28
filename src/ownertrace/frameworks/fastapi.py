@@ -16,11 +16,13 @@ from ownertrace.core.model import AuthStatus, Evidence, IdParam, OwnershipStatus
 from ownertrace.core.ownership import (
     CURRENT_USER,
     NOTHING,
+    USER,
     Tracer,
     Value,
     compound,
     is_current_user,
 )
+from ownertrace.core.paths import Match, match
 from ownertrace.core.project import Project
 from ownertrace.core.requirement import All, Atom, Kind, Requirement, render_roles, roles, status
 from ownertrace.frameworks.base import (
@@ -42,6 +44,9 @@ _SCHEMES = {
     "OAuth2PasswordBearer", "OAuth2AuthorizationCodeBearer", "OAuth2", "HTTPBearer", "HTTPBasic",
     "HTTPDigest", "APIKeyHeader", "APIKeyCookie", "APIKeyQuery", "OpenIdConnect",
 }  # fmt: skip
+_ROUTERS = {"APIRouter", "FastAPI"}
+_OTHER_MIDDLEWARE = re.compile(r"(?i)cors|csrf|gzip|rate_?limit|throttl|logg|trace|metric|header")
+_EXEMPTS = re.compile(r"(?i)exclu|exempt|skip|white_?list|allow_?list|public|anonymous")
 _MODELS = {"BaseModel", "SQLModel", "GenericModel"}
 _AUTH_NAME = re.compile(
     r"(?i)auth|current_?user|require|permission|verify|login|jwt|token|role|scope"
@@ -62,6 +67,10 @@ class _Dependency:
     line: int
     scopes: tuple[str, ...] = ()
     type: str | None = None
+    # Set when a project function returned the finished Depends(...).
+    made: _Callable | None = None
+    # Paths that function was told to leave open, such as exclude_routes=[...].
+    exempt: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +93,7 @@ class _Router:
     module: ir.Module
     name: str
     dependencies: list[_Dependency] = field(default_factory=list)
+    application: bool = False
     # (parent, dependencies given to include_router)
     parents: list[tuple[tuple[str, str], list[_Dependency]]] = field(default_factory=list)
 
@@ -96,6 +106,7 @@ class FastAPI:
         self.project = project
         self._routers: dict[tuple[str, str], _Router] = {}
         self._middleware: list[Evidence] = []
+        self._path = ""
         self._read_routers()
 
     def analyze(self, route: Route) -> Row:
@@ -108,6 +119,7 @@ class FastAPI:
                 OwnershipStatus.UNKNOWN if row.id_params else OwnershipStatus.NOT_APPLICABLE
             )
             return row
+        self._path = route.path
         declared = self._decorator_dependencies(func)
         chains = self._router_dependencies(func)
         found: list[Requirement | None] = []
@@ -124,6 +136,12 @@ class FastAPI:
                 row.auth_status = AuthStatus.UNKNOWN
                 row.auth_evidence = self._middleware[:1]
                 row.review(f"a middleware may check access ({at(self._middleware[0])})")
+            elif not self._reaches_app(func):
+                row.auth_status = AuthStatus.UNKNOWN
+                row.review(
+                    "it was not seen how this route reaches the application, so dependencies "
+                    "added there may be missing"
+                )
             else:
                 row.review("no security dependency was found")
         elif row.auth_status is AuthStatus.AUTHENTICATED:
@@ -150,33 +168,114 @@ class FastAPI:
     def _read_routers(self) -> None:
         for module in self.project.modules.values():
             for name, value in module.variables.items():
-                if isinstance(value, ir.Call) and ir.simple_name(value.func) in (
-                    "APIRouter",
-                    "FastAPI",
-                ):
-                    key = (module.path, name)
-                    self._routers[key] = _Router(module, name, self._listed(value, module))
+                self._read_router((module.path, name), value, module)
+            for func in self._functions(module):
+                for stmt in ir.walk_statements(func.body or ()):
+                    if isinstance(stmt, ir.Assign) and isinstance(stmt.target, ir.Name):
+                        name = f"{func.name}.{stmt.target.id}"
+                        self._read_router((module.path, name), stmt.value, module)
         for module in self.project.modules.values():
-            bodies = [tuple(module.statements), *(f.body or () for f in module.functions.values())]
-            bodies += [m.body or () for c in module.classes.values() for m in c.methods]
-            for body in bodies:
+            bodies: list[tuple[ir.Func | None, tuple[ir.Stmt, ...]]] = [
+                (None, tuple(module.statements)),
+                *((f, f.body or ()) for f in self._functions(module)),
+            ]
+            for scope, body in bodies:
                 for expr in ir.walk(body):
                     if isinstance(expr, ir.Call) and isinstance(expr.func, ir.Attr):
-                        self._read_call(expr, expr.func, module)
+                        self._read_call(expr, expr.func, module, scope)
             for func in module.functions.values():
                 for mark in func.annotations:
                     if mark.name == "middleware" and self._rejects(func):
                         self._middleware.append(evidence(module, mark.line))
 
-    def _read_call(self, call: ir.Call, func: ir.Attr, module: ir.Module) -> None:
+    def _functions(self, module: ir.Module) -> list[ir.Func]:
+        tops = [
+            *module.functions.values(),
+            *(m for c in module.classes.values() for m in c.methods),
+        ]
+        return [f for top in tops for f in top.nested()]
+
+    def _read_router(self, key: tuple[str, str], value: ir.Expr, module: ir.Module) -> None:
+        name = ir.simple_name(value) or ""
+        if not isinstance(value, ir.Call):
+            return
+        cls = self.project.resolve(module, name)
+        known = name in _ROUTERS or (
+            isinstance(cls, ir.Class)
+            and bool(_ROUTERS.intersection(self.project.external_bases(cls)))
+        )
+        if known or (cls is None and name.endswith("Router")):
+            application = name == "FastAPI" or (
+                isinstance(cls, ir.Class) and "FastAPI" in self.project.external_bases(cls)
+            )
+            self._routers[key] = _Router(module, key[1], self._listed(value, module), application)
+
+    def _router_key(
+        self, expr: ir.Expr, module: ir.Module, scope: ir.Func | None, depth: int = 0
+    ) -> tuple[str, str] | None:
+        """The router an expression stands for, also one made inside a function."""
+        if scope is not None and isinstance(expr, ir.Name):
+            key = (module.path, f"{scope.name}.{expr.id}")
+            if key in self._routers:
+                return key
+            for stmt in ir.walk_statements(scope.body or ()):
+                if (
+                    isinstance(stmt, ir.Assign)
+                    and stmt.target == ir.Name(expr.id, stmt.target.line)
+                    and isinstance(stmt.value, ir.Call)
+                ):
+                    return self._router_key(stmt.value, module, scope, depth + 1)
+        if isinstance(expr, ir.Call) and depth < 5:
+            maker = self._symbol(expr.func, module)
+            for stmt in ir.walk_statements(maker.body or () if isinstance(maker, ir.Func) else ()):
+                if isinstance(stmt, ir.Return) and isinstance(stmt.value, ir.Name):
+                    assert isinstance(maker, ir.Func)  # noqa: S101 - the loop is empty otherwise
+                    return self._router_key(stmt.value, maker.module, maker, depth + 1)
+            return None
+        place = self._variable(expr, module)
+        if place is not None and place not in self._routers and depth < 5:
+            owner = self.project.modules[place[0]]
+            made = owner.variables[place[1]]
+            if isinstance(made, ir.Call):
+                return self._router_key(made, owner, None, depth + 1) or place
+        return place
+
+    def _reaches_app(self, func: ir.Func) -> bool:
+        for mark in func.annotations:
+            if isinstance(mark.expr, ir.Call) and isinstance(mark.expr.func, ir.Attr):
+                key = self._router_key(mark.expr.func.obj, func.module, self._enclosing(func))
+                seen: set[tuple[str, str]] = set()
+                stack = [key] if key else []
+                while stack:
+                    current = stack.pop()
+                    router = self._routers.get(current)
+                    if router is None or current in seen:
+                        continue
+                    seen.add(current)
+                    if router.application:
+                        return True
+                    stack += [parent for parent, _ in router.parents]
+        return False
+
+    def _enclosing(self, func: ir.Func) -> ir.Func | None:
+        for outer in self._functions(func.module):
+            if func in outer.functions.values():
+                return outer
+        return None
+
+    def _read_call(
+        self, call: ir.Call, func: ir.Attr, module: ir.Module, scope: ir.Func | None
+    ) -> None:
         if func.name == "include_router" and call.args:
-            child = self._routers.get(self._variable(call.args[0], module) or ("", ""))
-            parent = self._variable(func.obj, module) or (module.path, ir.text(func.obj))
+            child = self._routers.get(self._router_key(call.args[0], module, scope) or ("", ""))
+            parent = self._router_key(func.obj, module, scope) or (module.path, ir.text(func.obj))
             if child is not None:
                 child.parents.append((parent, self._listed(call, module)))
         elif func.name == "add_middleware" and call.args:
             name = ir.simple_name(call.args[0]) or ""
             cls = self.project.resolve(module, name)
+            if _OTHER_MIDDLEWARE.search(name):
+                return
             if isinstance(cls, ir.Class):
                 if any(self._rejects(m) for m in cls.methods):
                     self._middleware.append(evidence(module, call.line))
@@ -222,14 +321,76 @@ class FastAPI:
                 given = module.variables[place[1]]
         if given is None:
             return []
-        return [d for item in ir.children(given) if (d := self._depends(item, module, None))]
+        return [self._item(item, module) for item in ir.children(given)]
+
+    def _item(self, expr: ir.Expr, module: ir.Module) -> _Dependency:
+        """One entry of dependencies=[...], where a function may build the Depends(...)."""
+        found = self._depends(expr, module, None) or self._maker(expr, module, None)
+        if found is not None:
+            return found
+        place = self._variable(expr, module)
+        if place is not None:
+            owner = self.project.modules[place[0]]
+            value = owner.variables[place[1]]
+            found = self._depends(value, owner, None) or self._maker(value, owner, None)
+            if found is not None:
+                return found
+        return _Dependency(expr, module, expr.line)
+
+    def _maker(
+        self, expr: ir.Expr | None, module: ir.Module, kind: str | None
+    ) -> _Dependency | None:
+        """A call to a project function that returns the finished Depends(...)."""
+        maker = self._symbol(expr.func, module) if isinstance(expr, ir.Call) else None
+        if isinstance(maker, ir.Func) and isinstance(expr, ir.Call):
+            texts = tuple(
+                t
+                for v in (*expr.args, *(v for _, v in expr.kwargs))
+                for t in self.project.strings(module, v) or ()
+            )
+            for stmt in ir.walk_statements(maker.body or ()):
+                inner = stmt.value if isinstance(stmt, ir.Return) else None
+                made = self._depends(inner, maker.module, None)
+                if made is None or made.target is None:
+                    continue
+                name = ir.simple_name(made.target)
+                if name in maker.functions:
+                    target: _Callable | None = _Callable(
+                        maker.functions[name], expr.line, module, constants=texts
+                    )
+                else:
+                    target = self._resolve(made.target, maker.module, expr.line, {}, 0)
+                if target is None:
+                    return _Dependency(expr, module, expr.line, made.scopes, kind)
+                if texts and not target.constants:
+                    target = replace(target, constants=texts)
+                exempt = self._exempt(maker, expr, module)
+                return _Dependency(
+                    made.target, module, expr.line, made.scopes, kind, target, exempt
+                )
+        return None
+
+    def _exempt(self, maker: ir.Func, call: ir.Call, module: ir.Module) -> tuple[str, ...]:
+        found: list[str] = []
+        given = [(p.name, a) for p, a in zip(maker.params, call.args, strict=False)]
+        for name, value in (*given, *call.kwargs):
+            if not _EXEMPTS.search(name) or (isinstance(value, ir.Lit) and not value.value):
+                continue
+            if isinstance(value, ir.Name) and value.id in module.variables:
+                value = module.variables[value.id]
+            texts = [e.value for e in ir.walk(value) if isinstance(e, ir.Lit)]
+            paths = [t for t in texts if isinstance(t, str) and t.startswith("/")]
+            found += paths or ["/**"]  # An unreadable list may cover any path.
+        return tuple(found)
 
     def _router_dependencies(self, func: ir.Func) -> list[list[_Dependency]]:
         """One dependency list for each way the router of a handler reaches the application."""
         start = None
         for mark in func.annotations:
             if isinstance(mark.expr, ir.Call) and isinstance(mark.expr.func, ir.Attr):
-                start = start or self._variable(mark.expr.func.obj, func.module)
+                start = start or self._router_key(
+                    mark.expr.func.obj, func.module, self._enclosing(func)
+                )
         if start is None:
             return [[]]
         found: list[list[_Dependency]] = []
@@ -269,10 +430,12 @@ class FastAPI:
 
     def dependency_of(self, param: ir.Param, module: ir.Module) -> _Dependency | None:
         found = self._depends(param.default, module, param.type)
+        found = found or self._maker(param.default, module, param.type)
         if found is not None:
             return found
         for mark in param.annotations:
             found = self._depends(mark.expr, module, param.type)
+            found = found or self._maker(mark.expr, module, param.type)
             if found is not None:
                 return found
         # CurrentUser = Annotated[User, Depends(get_current_user)]
@@ -303,6 +466,8 @@ class FastAPI:
     def resolve(
         self, dependency: _Dependency, constants: dict[str, ir.Literal] | None = None
     ) -> _Callable | None:
+        if dependency.made is not None:
+            return dependency.made
         target = dependency.target
         if target is None:
             cls = self.project.type_class(dependency.module, dependency.type)
@@ -446,6 +611,9 @@ class FastAPI:
         place = evidence(dependency.module, dependency.line)
         target = self.resolve(dependency)
         items: list[Requirement] = []
+        if any(match(p, self._path) is not Match.NONE for p in dependency.exempt):
+            why = f"a dependency has an exception that may cover this path ({at(place)})"
+            return Atom(Kind.UNKNOWN, why, place)
         if dependency.scopes:
             items.append(
                 All(tuple(Atom(Kind.ROLE, f"scope:{s}", place) for s in dependency.scopes))
@@ -568,9 +736,9 @@ class _Binder:
         cls = framework.project.type_class(module, param.type)
         if dependency is not None:
             value = self.run(dependency, depth)
-            if value == NOTHING and is_current_user(param.name):
-                return CURRENT_USER
             declared = framework.project.type_class(module, dependency.type)
+            if is_current_user(param.name) and USER not in value.labels:
+                return _typed(CURRENT_USER, declared or value.cls)
             if declared is not None and (
                 value.cls is None or value.cls in framework.project.ancestry(declared)
             ):
@@ -615,7 +783,11 @@ class _Binder:
                 for p in target.func.params
                 if p.name not in ("self", "cls")
             }
+            unlinked, cut = list(self.tracer.unlinked), set(self.tracer.cut)
             value = self.tracer.call(target.func, Value(cls=target.cls), args)
+            if not any(v.all_labels() - {USER} for v in args.values()):
+                # Without a request ID, its comparisons are about the login, not an object.
+                self.tracer.unlinked, self.tracer.cut = unlinked, cut
             if target.func.name == "__init__" and target.cls is not None:
                 value = compound(args.items(), cls=target.cls)
             self._values[key] = value
@@ -627,7 +799,7 @@ class _Binder:
         return Value(frozenset({param.label}))
 
 
-def _typed(value: Value, cls: ir.Class) -> Value:
+def _typed(value: Value, cls: ir.Class | None) -> Value:
     return replace(value, cls=cls)
 
 

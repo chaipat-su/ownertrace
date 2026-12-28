@@ -33,7 +33,7 @@ def find_handler(project: Project, route: Route) -> ir.Func | None:
     if not found:
         everything = [*module.functions.values()]
         everything += [m for c in module.classes.values() for m in c.methods]
-        found = [f for f in everything if f.name == name]
+        found = [f for top in everything for f in top.nested() if f.name == name]
     return min(found, key=lambda f: (abs(f.line - line), f.line), default=None)
 
 
@@ -117,12 +117,17 @@ def at(place: Evidence) -> str:
 
 _DENIED = re.compile(
     r"(?i)unauthori[sz]ed|unauthenticated|not_?authenticated|invalid_?(token|credential)"
+    r"|^(auth|authentication|login|token|credentials?)_?(exception|error|required)$"
 )
 _REFUSED = re.compile(r"(?i)forbidden|permission|access_?denied|not_?allowed|privilege")
+_COMPARISONS = {"==", "!=", "in", "not in", "<=", ">=", "<", ">"}
 _ROLE_TEST = re.compile(
     r"(?i)^(user_?)?(roles?|permissions?|scopes?|authorit(y|ies)|groups?)$"
     r"|^(is|has)_?(super_?user|admin|staff|owner_admin|moderator|manager)$|^(admin|super_?user)$"
 )
+
+
+_SET_TESTS = {"issubset", "issuperset", "isdisjoint", "intersection", "any", "all"}
 
 
 def denial(
@@ -134,8 +139,14 @@ def denial(
     def visit(statements: tuple[ir.Stmt, ...], test: ir.Expr | None) -> None:
         for stmt in statements:
             if isinstance(stmt, ir.If):
-                visit(stmt.then, stmt.test)
-                visit(stmt.other, stmt.test)
+                condition = ir.substitute(stmt.test, aliases)
+                visit(stmt.then, condition)
+                visit(stmt.other, condition)
+                # "if allowed: return" makes the rest the refusal.
+                left = [ir.substitute(t, aliases) for t in _early_returns(stmt)]
+                if left:
+                    earlier = () if test is None else (test,)
+                    test = ir.Other("or", (*earlier, *left), stmt.line)
             elif isinstance(stmt, ir.Block):
                 visit(stmt.body, test)
             elif isinstance(stmt, ir.Raise) and stmt.value is not None:
@@ -146,6 +157,12 @@ def denial(
                 if code is not None:
                     found.append((test, stmt.line, code))
 
+    # permissions = user.permissions
+    aliases = {
+        s.target.id: s.value
+        for s in ir.walk_statements(body)
+        if isinstance(s, ir.Assign) and isinstance(s.target, ir.Name) and _tests_role(s.value)
+    }
     names = {
         s.target.id: code
         for s in ir.walk_statements(body)
@@ -158,6 +175,14 @@ def denial(
         if code is not None:
             names.setdefault(name, code)
     visit(body, None)
+    return found
+
+
+def _early_returns(stmt: ir.If) -> list[ir.Expr]:
+    found = []
+    for part in ir.walk_statements((stmt,)):
+        if isinstance(part, ir.If) and part.then and isinstance(part.then[-1], ir.Return):
+            found.append(part.test)
     return found
 
 
@@ -185,25 +210,32 @@ def role_names(
 ) -> list[str]:
     """Roles a condition tests: "user.role != ADMIN" gives ADMIN, "not user.is_admin" is_admin."""
     names: list[str] = []
-    for expr in ir.walk(test):
-        attribute = ir.simple_name(expr) if isinstance(expr, ir.Attr | ir.Name) else None
-        if isinstance(expr, ir.Binary) and expr.op in ("==", "!=", "in", "not in"):
-            sides = (expr.left, expr.right)
-            tested = [_tests_role(s) for s in sides]
+
+    def visit(expr: ir.Expr) -> None:
+        name = ir.simple_name(expr) or ""
+        if isinstance(expr, ir.Binary) and expr.op in _COMPARISONS:
+            tested = [_tests_role(side) for side in (expr.left, expr.right)]
             if any(tested):
                 other = expr.right if tested[0] else expr.left
                 found = project.strings(module, other)
-                names += found or list(constants) or [f"<{ir.text(other)}>"]
-                return list(dict.fromkeys(names))
-        elif isinstance(expr, ir.Call) and _ROLE_TEST.match(ir.simple_name(expr.func) or ""):
-            found = [t for a in expr.args for t in project.strings(module, a) or []]
-            names += found or list(constants) or [ir.simple_name(expr.func) or ""]
-        elif attribute and _ROLE_TEST.match(attribute):
-            names += (
-                list(constants)
-                if attribute.lower().startswith(("role", "perm", "scope"))
-                else [attribute]
-            )
+                names.extend(found or constants or [f"<{ir.text(other)}>"])
+                return
+        elif isinstance(expr, ir.Call) and name in _SET_TESTS and constants:
+            if any(_tests_role(e) for e in (expr.func, *expr.args)):
+                names.extend(constants)
+                return
+        elif isinstance(expr, ir.Call) and _ROLE_TEST.match(name):
+            given = [t for a in expr.args for t in project.strings(module, a) or []]
+            names.extend(given or constants or [name])
+            return
+        elif isinstance(expr, ir.Attr | ir.Name) and _ROLE_TEST.match(name):
+            plural = name.lower().startswith(("role", "perm", "scope"))
+            names.extend(constants if plural else [name])
+            return
+        for child in ir.children(expr):
+            visit(child)
+
+    visit(test)
     return list(dict.fromkeys(names))
 
 

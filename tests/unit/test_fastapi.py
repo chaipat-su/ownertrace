@@ -42,6 +42,14 @@ def require_role(*allowed: str):
         return user
     return check
 
+def require_permissions(*required: str):
+    wanted = frozenset(required)
+    async def dependency(user: CurrentUser) -> None:
+        if user.is_superuser or wanted <= user.permissions:
+            return
+        raise HTTPException(status_code=403)
+    return Depends(dependency)
+
 class RoleChecker:
     def __init__(self, allowed: list[str]) -> None:
         self.allowed = allowed
@@ -82,7 +90,7 @@ from fastapi import APIRouter, Depends, HTTPException, Security
 from sqlmodel import select
 from app.deps import *
 from app.deps import CurrentUser, admin, allow_staff, bearer, get_current_user, maybe_user
-from app.deps import must_have_user, own_item, require_role
+from app.deps import must_have_user, own_item, require_permissions, require_role
 from app.models import Item, Move, User
 from outside import require_login
 
@@ -208,3 +216,157 @@ def test_ownership_inside_a_dependency(run: Analyze) -> None:
 def test_body_model_fields_are_object_ids(run: Analyze) -> None:
     row = fastapi(run, ", move: Move", "return session.get(Item, move.item_id)")
     assert [p.label for p in row.id_params] == ["path:item_id", "body:item_id"]
+
+
+def test_a_function_that_returns_the_finished_dependency(run: Analyze) -> None:
+    row = fastapi(run, mark=', dependencies=[require_permissions("item.read")]')
+    assert (row.auth_status, row.roles) == (Auth.ROLE_BASED, "is_superuser OR item.read")
+
+
+def test_an_unread_entry_of_dependencies_is_unknown(run: Analyze) -> None:
+    row = fastapi(run, mark=", dependencies=[require_login()]")
+    assert row.auth_status is Auth.UNKNOWN
+    assert row.reasons
+
+
+def service(run: Analyze, files: dict[str, str], handler: str, path: str) -> Row:
+    return run(files, "python_fastapi", handler, "GET", path)
+
+
+CUSTOM_ROUTER = {
+    "app/routing.py": "from fastapi import APIRouter\nclass Router(APIRouter):\n    pass\n",
+    "app/auth.py": """
+from fastapi import Depends, HTTPException, Request
+from fastapi.security import OAuth2PasswordBearer
+from app.context import Context
+scheme = OAuth2PasswordBearer(tokenUrl="login")
+
+def load_login(token: str = Depends(scheme)):
+    return decode(token)
+
+class CheckPermission:
+    def __init__(self, permission: str) -> None:
+        self.permission = permission
+    def __call__(self, request: Request) -> bool:
+        granted = Context.get_current_user().permissions
+        if "*" in granted:
+            return True
+        if isinstance(self.permission, str) and self.permission in granted:
+            return True
+        raise PermissionException("no")
+
+class Scope:
+    def __call__(self, request: Request):
+        user = Context.get_current_user()
+        conditions = []
+        conditions.append(Order.dept_id == user.dept_id)
+        return or_(*conditions)
+
+def Permission(name: str):
+    return Depends(CheckPermission(name))
+
+def Login(exclude_routes: list[str] | None = None):
+    return Depends(load_login)
+
+def DataScope():
+    return Depends(Scope())
+""",
+    "app/context.py": """
+class Context:
+    @staticmethod
+    def get_current_user():
+        return _user.get()
+""",
+    "app/main.py": """
+from fastapi import FastAPI
+from app.orders import router
+app = FastAPI()
+app.include_router(router)
+""",
+    "app/orders.py": """
+from app.auth import DataScope, Login, Permission
+from app.routing import Router
+router = Router(prefix="/orders", dependencies=[Login({exclude})])
+
+@router.get("/{{order_id}}", dependencies=[Permission("order:read")])
+async def read(order_id: int, db: Session, scope=DataScope()):
+    return await OrderService.find(db, order_id, scope)
+
+class OrderService:
+    @classmethod
+    async def find(cls, db, order_id, scope):
+        return await cls._load(db, order_id, scope)
+    @classmethod
+    async def _load(cls, db, order_id, scope):
+        return (await db.execute(select(Order).where(Order.id == order_id, scope))).first()
+""",
+}
+
+
+@pytest.mark.parametrize(
+    ("exclude", "auth", "roles"),
+    [
+        ("", Auth.ROLE_BASED, "* OR order:read"),
+        ('exclude_routes=["/other"]', Auth.ROLE_BASED, "* OR order:read"),
+        # The exception list covers this path, so the login may not apply.
+        ('exclude_routes=["/orders/{{order_id}}"]', Auth.UNKNOWN, ""),
+    ],
+)
+def test_router_subclass_and_permission_objects(
+    run: Analyze, exclude: str, auth: Auth, roles: str
+) -> None:
+    files = {**CUSTOM_ROUTER}
+    files["app/orders.py"] = files["app/orders.py"].format(exclude=exclude.replace("{{", "{"))
+    files["app/orders.py"] = files["app/orders.py"].replace("}}", "}")
+    row = service(run, files, "read", "/orders/{order_id}")
+    assert row.auth_status is auth, row.reasons
+    if auth is not Auth.UNKNOWN:
+        assert row.roles == roles
+    # The condition that limits rows to the department comes from a dependency.
+    assert row.ownership is Own.FOUND, row.reasons
+
+
+def test_a_router_made_inside_a_function(run: Analyze) -> None:
+    files = {
+        "app/items.py": """
+from fastapi import APIRouter
+def make_router() -> APIRouter:
+    router = APIRouter()
+    @router.get("/items")
+    async def listing():
+        return []
+    return router
+""",
+        "app/main.py": """
+from fastapi import Depends, FastAPI
+from app.deps import admin
+from app.items import make_router
+def make_app() -> FastAPI:
+    app = FastAPI()
+    app.include_router(make_router(), dependencies=[Depends(admin)])
+    return app
+""",
+        "app/deps.py": DEPS,
+    }
+    row = service(run, files, "listing", "/items")
+    assert (row.auth_status, row.roles) == (Auth.ROLE_BASED, "is_superuser")
+
+
+def test_a_router_that_never_reaches_the_app_is_unknown(run: Analyze) -> None:
+    text = "from fastapi import APIRouter\nrouter = APIRouter()\n@router.get('/x')\ndef x():\n    return 1\n"
+    row = service(run, {"app/x.py": text}, "x", "/x")
+    assert row.auth_status is Auth.UNKNOWN
+    assert any("reaches the application" in r for r in row.reasons)
+
+
+def test_an_id_whose_use_is_lost_is_unknown(run: Analyze) -> None:
+    row = fastapi(run, ", user: CurrentUser", "return registry[item_id]")
+    assert row.ownership is Own.UNKNOWN
+    assert any("no use in a data access" in r for r in row.reasons)
+
+
+def test_refusing_to_act_on_oneself_is_not_an_ownership_check(run: Analyze) -> None:
+    body = """if user.id == item_id:
+        return failure("you cannot delete yourself")
+    return session.delete(Item, item_id)"""
+    assert fastapi(run, ", user: CurrentUser", body).ownership is Own.NOT_FOUND
