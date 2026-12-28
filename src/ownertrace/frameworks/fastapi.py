@@ -25,7 +25,7 @@ from ownertrace.core.ownership import (
 )
 from ownertrace.core.paths import Match, match
 from ownertrace.core.project import Project
-from ownertrace.core.requirement import All, Atom, Kind, Requirement, render_roles, status
+from ownertrace.core.requirement import All, Atom, Kind, Requirement, render_roles, roles, status
 from ownertrace.frameworks.base import (
     add_path_ids,
     at,
@@ -122,7 +122,8 @@ class FastAPI:
             )
             return row
         self._path = route.path
-        declared = self._decorator_dependencies(func)
+        fields = self._class_fields(func)
+        declared = [*self._decorator_dependencies(func), *(d for _, _, d in fields if d)]
         chains = self._router_dependencies(func)
         found: list[Requirement | None] = []
         for chain in chains:
@@ -153,17 +154,38 @@ class FastAPI:
             self._explain_inline(row, func)
 
         binder = _Binder(self, route.path)
-        args = {p.name: binder.bind(p, func) for p in func.params}
+        args = {p.name: binder.bind(p, func.module) for p in func.params}
         for dependency in [*chains[0], *declared]:
             binder.run(dependency, 0)
         add_path_ids(row, binder.ids, route.path)
-        returned = binder.tracer.call(func, NOTHING, args)
+        view = NOTHING
+        if func.owner is not None and args.pop("self", None) is not None:
+            held = [(p.name, binder.bind(p, owner)) for p, owner, _ in fields]
+            view = compound(held, cls=func.owner)
+        returned = binder.tracer.call(func, view, args)
         binder.tracer.finish(returned)
         if func.broken:
             row.auth_status = AuthStatus.UNKNOWN
             row.review("the handler contains a syntax error")
         set_ownership(row, binder.tracer)
         return row
+
+    def _class_fields(self, func: ir.Func) -> list[tuple[ir.Param, ir.Module, _Dependency | None]]:
+        """Class-based views: user = Depends(...) in the class body or its constructor."""
+        if func.owner is None:
+            return []
+        found: dict[str, tuple[ir.Param, ir.Module, _Dependency | None]] = {}
+        for cls in self.project.ancestry(func.owner):
+            params = [
+                ir.Param(name, item.type, item.annotations, item.value, item.line)
+                for name, item in cls.fields.items()
+            ]
+            params += [p for m in cls.named("__init__") for p in m.params if p.name != "self"]
+            for param in params:
+                dependency = self.dependency_of(param, cls.module)
+                if dependency is not None or param.name in cls.fields:
+                    found.setdefault(param.name, (param, cls.module, dependency))
+        return [item for item in found.values() if item[2] is not None]
 
     # Routers
 
@@ -210,7 +232,14 @@ class FastAPI:
             application = name == "FastAPI" or (
                 isinstance(cls, ir.Class) and "FastAPI" in self.project.external_bases(cls)
             )
-            self._routers[key] = _Router(module, key[1], self._listed(value, module), application)
+            given = self._listed(value, module)
+            for owner in self.project.ancestry(cls) if isinstance(cls, ir.Class) else ():
+                # class UserRouter(APIRouter): super().__init__(dependencies=[...])
+                for maker in owner.named("__init__"):
+                    for expr in ir.walk(maker.body or ()):
+                        if isinstance(expr, ir.Call) and ir.simple_name(expr) == "__init__":
+                            given += self._listed(expr, owner.module)
+            self._routers[key] = _Router(module, key[1], given, application)
 
     def _router_key(
         self, expr: ir.Expr, module: ir.Module, scope: ir.Func | None, depth: int = 0
@@ -689,6 +718,11 @@ class FastAPI:
                 continue  # if not ENABLE_TOKENS: raise HTTPException(403)
             where = evidence(func.module, line)
             needed = denied_roles(test, self.project, func.module, where, target.constants)
+            if needed is None and code == 403 and target.constants and _on_self(test):
+                # RequirePermission("orders:manage") compares it in a way that was not read.
+                needed = roles(list(target.constants), where)
+            if needed is None and code == 403 and test is not None:
+                needed = self._refused_below(test, func)
             if needed is not None:
                 items.append(needed)
             elif credentials and (code == 401 or not items):
@@ -704,6 +738,26 @@ class FastAPI:
             )
             else items
         )
+
+    def _refused_below(self, test: ir.Expr, func: ir.Func) -> Requirement | None:
+        """if service.active_superuser(user) is None: the method says who gets nothing."""
+        call = test.left if isinstance(test, ir.Binary) and test.op in ("is", "==") else None
+        call = test.value if isinstance(test, ir.Not) else call
+        for stmt in ir.walk_statements(func.body or ()):
+            if isinstance(stmt, ir.Assign) and ir.text(stmt.target) == ir.text(call):
+                call = stmt.value
+        name = ir.simple_name(call.func) if isinstance(call, ir.Call) else None
+        found: list[Requirement] = []
+        for method in (m for c in self.project.classes() for m in c.named(name or "")):
+            for stmt in ir.walk_statements(method.body or ()):
+                last = stmt.then[-1] if isinstance(stmt, ir.If) and stmt.then else None
+                if not isinstance(last, ir.Return) or not isinstance(stmt, ir.If):
+                    continue
+                if last.value is None or isinstance(last.value, ir.Lit) and not last.value.value:
+                    where = evidence(method.module, stmt.line)
+                    needed = denied_roles(stmt.test, self.project, method.module, where)
+                    found += [needed] if needed is not None else []
+        return found[0] if len(found) == 1 else None
 
     def _has_scheme(self, func: ir.Func, seen: tuple[ir.Func, ...]) -> bool:
         for dependency in self._parameter_dependencies(func):
@@ -751,8 +805,8 @@ class _Binder:
         self._variables = set(path_variables(path))
         self._values: dict[object, Value] = {}
 
-    def bind(self, param: ir.Param, func: ir.Func, depth: int = 0) -> Value:
-        framework, module = self.framework, func.module
+    def bind(self, param: ir.Param, module: ir.Module, depth: int = 0) -> Value:
+        framework = self.framework
         dependency = framework.dependency_of(param, module)
         cls = framework.project.type_class(module, param.type)
         if dependency is not None:
@@ -800,7 +854,7 @@ class _Binder:
         if key not in self._values:
             self._values[key] = NOTHING
             args = {
-                p.name: self.bind(p, target.func, depth + 1)
+                p.name: self.bind(p, target.func.module, depth + 1)
                 for p in target.func.params
                 if p.name not in ("self", "cls")
             }
@@ -818,6 +872,12 @@ class _Binder:
         if param not in self.ids:
             self.ids.append(param)
         return Value(frozenset({param.label}))
+
+
+def _on_self(test: ir.Expr | None) -> bool:
+    return test is not None and any(
+        isinstance(e, ir.Name) and e.id == "self" for e in ir.walk(test)
+    )
 
 
 def _is_setting(test: ir.Expr) -> bool:

@@ -216,3 +216,13 @@ def test_csv_cannot_start_a_formula(start: str) -> None:
     for name in ("path", "handler", "roles", "file", "review_reason"):
         assert cells[name].startswith("'")
     assert "\n" not in "".join(row) and "\t" not in "".join(row)
+
+
+def test_api_descriptions_do_not_repeat_endpoints_of_the_code() -> None:
+    from ownertrace.analyze import _without_copies
+    from ownertrace.core.model import Route
+
+    code = Route("GET", "/orders/:id", "ts_nestjs", "Orders.find", "a.ts", 3)
+    same = Route("GET", "/orders/{orderId}", "oas3", "", "", 0)
+    other = Route("DELETE", "/orders/{orderId}", "oas3", "", "", 0)
+    assert _without_copies([code, same, other], {"ts_nestjs"}) == ([code, other], 1)

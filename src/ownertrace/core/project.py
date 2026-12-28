@@ -194,7 +194,7 @@ class Project:
     # Types and methods
 
     def type_class(self, module: ir.Module, declared: str | None) -> ir.Class | None:
-        """The project class inside a declared type: Optional<Order> gives Order."""
+        """The project class of a declared type: Optional<Order> gives Order."""
         result = None
         for name in _WRAPPERS.findall(declared or ""):
             symbol = self.resolve(module, name.rpartition(".")[2])
@@ -204,6 +204,8 @@ class Project:
                     symbol = self.resolve(symbol, name.rpartition(".")[2])
             if isinstance(symbol, ir.Class):
                 result = symbol
+                if re.match(rf"{re.escape(name)}\s*[\[<]", (declared or "").strip()):
+                    return symbol  # Repository[Order] is a repository, not an order.
         return result
 
     def bases(self, cls: ir.Class) -> list[ir.Class]:

@@ -179,6 +179,7 @@ class Spring:
         path = self._without_context(route.path, file)
         root = _source_root(file)
         chains = [c for c in self.filters.chains if _source_root(c.module.path) == root]
+        chains = chains or self._from_libraries(file)
         if chains:
             decision = self.filters.decide(self._closest(chains, file), route.method, path)
             if decision is None:
@@ -211,21 +212,47 @@ class Spring:
             )
         return None
 
-    def _separate(self, chain: str, file: str) -> bool:
-        """Two applications of one repository, neither of which is built from the other."""
-        applications = {
+    def _from_libraries(self, file: str) -> list[Chain]:
+        """Chains of modules this application is built from, such as a shared security module."""
+        ours = self._build_for(file)
+        if ours is None or ours[0].rpartition("/")[0] != _source_root(file).rstrip("/"):
+            return []
+        applications = self._applications()
+        roots = {_source_root(c.module.path) for c in self.filters.chains} - applications
+        texts, seen = [ours[1]], set[str]()
+        while texts:
+            text = texts.pop()
+            for path, build in self._builds.items():
+                folder = path.rpartition("/")[0]
+                name = folder.rpartition("/")[2]
+                if name and folder not in seen and f"{folder}/" not in applications:
+                    if _mentions(text, name):
+                        seen.add(folder)
+                        texts.append(build)
+        return [
+            c
+            for c in self.filters.chains
+            if _source_root(c.module.path) in roots
+            and _source_root(c.module.path).rstrip("/") in seen
+        ]
+
+    def _applications(self) -> set[str]:
+        return {
             _source_root(c.module.path)
             for c in self.project.classes()
             if any(a.name in _APPLICATIONS for a in c.annotations)
         }
+
+    def _separate(self, chain: str, file: str) -> bool:
+        """Two applications of one repository, neither of which is built from the other."""
         theirs, ours = _source_root(chain), _source_root(file)
         build = self._build_for(file)
-        if not {theirs, ours} <= applications or build is None:
+        if ours not in self._applications() or build is None:
             return False
         if build[0].rpartition("/")[0] != ours.rstrip("/"):
             return False  # Only the build file of the whole repository was found.
         name = theirs.rstrip("/").rpartition("/")[2]
-        return bool(name) and not re.search(rf"\b{re.escape(name)}\b", build[1])
+        return bool(name) and not _mentions(build[1], name)
 
     def _closest(self, chains: list[Chain], file: str) -> list[Chain]:
         """With several applications in one module, prefer the package of the handler."""
@@ -666,3 +693,8 @@ def _context_values(text: str, suffix: str) -> list[str]:
         if isinstance(value, str):
             values.append(value)
     return values
+
+
+def _mentions(build: str, name: str) -> bool:
+    """Whether a build file names a module, and not one whose name only starts like it."""
+    return bool(re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", build))

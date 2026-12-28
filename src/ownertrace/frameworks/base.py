@@ -220,6 +220,9 @@ def role_names(
     def visit(expr: ir.Expr) -> None:
         name = ir.simple_name(expr) or ""
         if isinstance(expr, ir.Binary) and expr.op in _COMPARISONS:
+            if isinstance(expr.right, ir.Lit) and expr.right.value is None:
+                visit(expr.left)  # find_admin(user) is None
+                return
             tested = [_tests_role(side) for side in (expr.left, expr.right)]
             if any(tested):
                 other = expr.right if tested[0] else expr.left

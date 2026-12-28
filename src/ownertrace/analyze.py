@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 
 from ownertrace.core.idparams import is_path_id, path_variables
@@ -30,6 +31,11 @@ def analyze(tree: SourceTree, routes: list[Route], parser: SourceParser) -> Resu
         result.skipped += project.skipped
         analyzers[technology] = factory(project, tree)
     unsupported: Counter[str] = Counter()
+    routes, repeated = _without_copies(routes, set(analyzers))
+    if repeated:
+        result.notes.append(
+            f"{repeated} endpoints of API descriptions are the same as endpoints in the code"
+        )
     for route in routes:
         analyzer = analyzers.get(route.technology)
         if analyzer is None:
@@ -47,6 +53,19 @@ def analyze(tree: SourceTree, routes: list[Route], parser: SourceParser) -> Resu
     result.skipped = sorted({*result.skipped, *tree.skipped}, key=lambda s: (s.path, s.reason))
     result.rows.sort(key=lambda r: (r.path, r.method, r.file, r.line))
     return result
+
+
+def _without_copies(routes: list[Route], supported: set[str]) -> tuple[list[Route], int]:
+    """An OpenAPI file next to the code lists the same endpoints a second time."""
+
+    def key(route: Route) -> tuple[str, str]:
+        return route.method, re.sub(r"\{[^}]*\}|:\w+", "{}", route.path.rstrip("/"))
+
+    known = {key(r) for r in routes if r.technology in supported}
+    kept = [
+        r for r in routes if r.technology in supported or r.handler or r.file or key(r) not in known
+    ]
+    return kept, len(routes) - len(kept)
 
 
 def _unsupported(route: Route) -> Row:

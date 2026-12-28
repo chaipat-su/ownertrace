@@ -600,3 +600,66 @@ def test_guards_that_depend_on_the_object(
     }
     row = run(files, "ts_nestjs", "OrdersController.find", "GET", "/api/orders/:id")
     assert row.auth_status is expected, row.reasons
+
+
+OPTIONS = """
+import { SetMetadata, applyDecorators } from '@nestjs/common';
+export const Authenticated = (options = {}) => {
+  const decorators = [SetMetadata('auth_route', options)];
+  return applyDecorators(...decorators);
+};
+export class AuthGuard {
+  constructor(private reflector: Reflector, private auth: AuthService) {}
+  async canActivate(context) {
+    const options = this.reflector.getAllAndOverride('auth_route', [context.getHandler()]);
+    if (options.public) { return true; }
+    const request = context.switchToHttp().getRequest();
+    request.user = await this.auth.authenticate(request.headers, options);
+    return true;
+  }
+}
+export class AuthService {
+  async authenticate(headers, options) {
+    const user = await this.sessions.find(headers.cookie);
+    if (!user) { throw new UnauthorizedException(); }
+    if (options.admin && !user.isAdmin) { throw new ForbiddenException(); }
+    if (user.apiKey && options.permission !== false && !granted(options.permission)) { throw new ForbiddenException(); }
+    return user;
+  }
+}
+"""
+
+
+@pytest.mark.parametrize(
+    ("marks", "expected", "roles"),
+    [
+        ("@Authenticated({ public: true })", Auth.PUBLIC, ""),
+        ("@Authenticated({ admin: true, public: false })", Auth.ROLE_BASED, "admin"),
+        # Only clients with an API key need the permission.
+        ("@Authenticated({ permission: 'order.read' })", Auth.AUTHENTICATED, ""),
+        ("@Authenticated({ sharedLink: true })", Auth.UNKNOWN, ""),
+        ("@Authenticated({ roles: load() })", Auth.UNKNOWN, ""),
+    ],
+)
+def test_options_of_a_login_decorator(run: Analyze, marks: str, expected: Auth, roles: str) -> None:
+    files = {
+        "src/auth.ts": OPTIONS,
+        "src/app.module.ts": """
+import { AuthGuard } from './auth';
+const shared = [Logger, { provide: APP_GUARD, useClass: AuthGuard }];
+@Module({ providers: [...shared, Clock] })
+export class AppModule {}
+""",
+        "src/orders.controller.ts": f"""
+import {{ Authenticated }} from './auth';
+@Controller('orders')
+export class OrdersController {{
+  constructor(private orders: OrderRepository) {{}}
+  @Get(':id')
+  {marks}
+  find(@Param('id') id: string) {{ return this.orders.findById(id); }}
+}}
+""",
+    }
+    row = run(files, "ts_nestjs", "OrdersController.find", "GET", "/orders/:id")
+    assert (row.auth_status, row.roles) == (expected, roles), row.reasons

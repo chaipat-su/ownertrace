@@ -28,7 +28,7 @@ from ownertrace.lang import ir
 USER = "user"
 ROLE = "role"
 
-_MAX_DEPTH = 10
+_MAX_DEPTH = 14
 _MAX_OPTIONS = 4
 _MAX_STEPS = 60_000
 _MAX_WEIGHT = 400
@@ -79,6 +79,9 @@ _FILTER = re.compile(
     r"(?i)^(filter|find(?!_?(last)?_?index)|where|removeif|takewhile|dropwhile|single)"
 )
 _NAMES_USER = re.compile(r"(?i)user|owner|member|author|account|customer|current|principal")
+_CRITERION = re.compile(
+    r"(and|or)[A-Z]\w*(EqualTo|In|Like|Between|Null|GreaterThan|LessThan|LessThanOrEqualTo)$"
+)
 _ACCOUNT = re.compile(r"(?i)^(users?|auth|account|session|api_?key|login|token)")
 _CONTAINER = re.compile(r"(?i)^(contains|includes|has|indexof|containskey|anymatch|some|any)$")
 _EQUALS = re.compile(
@@ -159,6 +162,8 @@ class Env:
     this: Value
     # Local variables that were created as a list.
     lists: set[str] = field(default_factory=set)
+    # Criteria criteria = example.createCriteria(): what is added to one belongs to the other.
+    aliases: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -431,6 +436,10 @@ class Tracer:
             value = replace(value, cls=self.project.type_class(env.module, stmt.type))
         if isinstance(stmt.target, ir.Name):
             env.names[stmt.target.id] = value
+            if isinstance(stmt.value, ir.Call) and isinstance(stmt.value.func, ir.Attr):
+                source = stmt.value.func
+                if source.name in ("createCriteria", "or") and isinstance(source.obj, ir.Name):
+                    env.aliases[stmt.target.id] = source.obj.id
             if _makes_list(stmt.value):
                 env.lists.add(stmt.target.id)
             else:
@@ -438,12 +447,23 @@ class Tracer:
         elif isinstance(stmt.target, ir.Attr):
             # where.ownerId = user.id
             owner = stmt.target.obj
+            if isinstance(owner, ir.Name) and owner.id in ("self", "this"):
+                env.this = _with_part(env.this, stmt.target.name, value)
+                return
             known = env.names.get(owner.id) if isinstance(owner, ir.Name) else None
             if isinstance(owner, ir.Name) and known is not None and known.func is None:
                 if known.static is None and USER not in known.labels:
                     parts = [(k, v) for k, v in known.parts if k != stmt.target.name]
                     made = compound([*parts, (stmt.target.name, _plain(value))], known.labels)
                     env.names[owner.id] = replace(made, cls=known.cls, checks=known.checks)
+        elif isinstance(stmt.target, ir.Other) and stmt.target.kind.startswith("subscript"):
+            # filters["owner_id"] = user.id
+            base, *keys = stmt.target.children
+            known = env.names.get(base.id) if isinstance(base, ir.Name) else None
+            if isinstance(base, ir.Name) and known is not None and known.func is None:
+                key = keys[0].value if keys and isinstance(keys[0], ir.Lit) else None
+                part = key if isinstance(key, str) else f"#{len(known.parts)}"
+                env.names[base.id] = _with_part(known, part, _plain(value))
         elif isinstance(stmt.target, ir.Other):
             for name in ir.walk(stmt.target):
                 if isinstance(name, ir.Name):
@@ -486,11 +506,13 @@ class Tracer:
         if then_ends and else_ends:
             return True
         if then_ends:
-            env.names = else_env.names
+            env.names, env.this = else_env.names, else_env.this
         elif else_ends:
-            env.names = then_env.names
+            env.names, env.this = then_env.names, then_env.this
         else:
             env.names = _merge(then_env.names, else_env.names)
+            if then_env.this != else_env.this:
+                env.this = replace(join([then_env.this, else_env.this]), static=env.this.static)
         return False
 
     # Expressions
@@ -597,6 +619,11 @@ class Tracer:
             return NOTHING
         if isinstance(obj.static, ir.Class):
             return NOTHING
+        if obj.cls is not None:
+            getter = self._getter(obj.cls, name)
+            read = self.call(getter, obj, {}) if getter is not None else NOTHING
+            if read != NOTHING:
+                return read
         labels = obj.labels
         if USER in labels and _ROLE_NAMES.match(name):
             labels = (labels - {USER}) | {ROLE}
@@ -613,6 +640,14 @@ class Tracer:
                     symbol = self.project.resolve(owner.module, made) if made else None
                     kind = symbol if isinstance(symbol, ir.Class) else None
         return Value(labels, obj.checks, kind)
+
+    def _getter(self, cls: ir.Class, name: str) -> ir.Func | None:
+        """A @property or @cached_property."""
+        for owner in self.project.ancestry(cls):
+            for func in owner.named(name):
+                if any(a.name.endswith("property") for a in func.annotations):
+                    return func
+        return None
 
     def _binary(self, expr: ir.Binary, env: Env) -> Value:
         left, right = self.eval(expr.left, env), self.eval(expr.right, env)
@@ -631,6 +666,8 @@ class Tracer:
             if negative:
                 made, checks = _flip(made), _flip(checks)
             return Value(left.all_labels() | right.all_labels(), checks | made)
+        if expr.op in ("or", "||", "??") and not checks and self.project.language != "java":
+            return join([left, right])  # name or default
         if expr.op in ("and", "or"):
             return Value(frozenset(), checks)
         return Value(left.all_labels() | right.all_labels(), _unclear(checks))
@@ -707,6 +744,17 @@ class Tracer:
                 receiver = env.this
         args = [self.eval(a, env) for a in expr.args]
         kwargs = {k: self.eval(v, env) for k, v in expr.kwargs}
+        parent = isinstance(func, ir.Name) and name == "super"
+        if name == "__init__" and isinstance(func, ir.Attr):
+            parent = ir.simple_name(func.obj) == "super"
+        if parent and env.func is not None and env.func.owner is not None:
+            for base in self.project.bases(env.func.owner)[:1]:
+                env.this = self._initialized(base, env.this, args, kwargs)
+            return NOTHING
+        if self.project.language == "java":
+            filled = self._fill(expr, name, receiver, args, env)
+            if filled is not None:
+                return filled
         if isinstance(func, ir.Attr) and isinstance(func.obj, ir.Name) and args:
             if func.obj.id in env.lists and name in _APPENDS:
                 # conditions.append(Order.owner_id == user.id)
@@ -744,6 +792,32 @@ class Tracer:
             if agreed is not None:
                 return agreed
         return self._library(expr, name, receiver, args, kwargs, target, env)
+
+    def _fill(
+        self, expr: ir.Call, name: str, receiver: Value, args: list[Value], env: Env
+    ) -> Value | None:
+        """Objects that are filled by calls: setters, and the criteria of MyBatis examples."""
+        root: ir.Expr = expr.func
+        while isinstance(root, ir.Attr | ir.Call):
+            root = root.obj if isinstance(root, ir.Attr) else root.func
+        known = env.names.get(root.id) if isinstance(root, ir.Name) else None
+        if not isinstance(root, ir.Name) or known is None or known.func is not None:
+            return None
+        target = env.aliases.get(root.id, root.id)
+        if _CRITERION.match(name):
+            # example.createCriteria().andIdEqualTo(id).andOwnerIdEqualTo(me)
+            held = env.names.get(target, NOTHING)
+            if args and name.endswith(("EqualTo", "In")) and not name.endswith("NotEqualTo"):
+                part = Value(frozenset().union(*(a.all_labels() for a in args)))
+                env.names[target] = _with_part(held, f"#{len(held.parts)}", part)
+            return receiver
+        setter = re.match(r"set([A-Z]\w*)$", name)
+        if setter and len(args) == 1 and isinstance(expr.func, ir.Attr):
+            if isinstance(expr.func.obj, ir.Name) and USER not in known.labels:
+                field_name = setter[1][0].lower() + setter[1][1:]
+                env.names[root.id] = _with_part(known, field_name, _plain(args[0]))
+                return NOTHING
+        return None
 
     def _by_declared_type(
         self, target: Ambiguous, args: tuple[ir.Expr, ...], env: Env
@@ -831,13 +905,42 @@ class Tracer:
                 parts += args[0].parts
             else:
                 parts += [(n, _plain(v)) for n, v in zip(names, args, strict=False)]
-            return compound(parts, cls=cls)
+            return self._initialized(cls, compound(parts, cls=cls), args, kwargs)
         labels = frozenset().union(*(a.all_labels() for a in args))
         made = compound(parts, labels)
         checks = frozenset[Check]().union(*(a.checks for a in args))
         # The response carries the relation next to other data, so it decides nothing.
         lookups = frozenset(c for c in checks if c.lookup)
         return replace(made, checks=(checks - lookups) | _unclear(lookups))
+
+    def _initialized(
+        self, cls: ir.Class, made: Value, args: list[Value], kwargs: dict[str, Value]
+    ) -> Value:
+        """Run the constructor, which may store its arguments under other names."""
+        maker = next(
+            (
+                m
+                for owner in self.project.ancestry(cls)
+                for m in owner.methods
+                if m.name in ("__init__", "constructor") and m.body and not m.broken
+            ),
+            None,
+        )
+        if maker is None or id(maker) in self._stack or len(self._stack) >= _MAX_DEPTH:
+            return made
+        names = self.bind(maker.params, args, kwargs, maker.module)
+        for param in maker.params:
+            if param.name not in ("self", "cls"):
+                names.setdefault(param.name, NOTHING)
+        env = Env(names, maker, maker.module, made)
+        self._stack.append(id(maker))
+        self._returned.append([])
+        try:
+            self._run(maker.body or (), env)
+        finally:
+            self._stack.pop()
+            self._returned.pop()
+        return replace(env.this, cls=made.cls)
 
     def _invoke(self, target: Value, args: list[Value], kwargs: dict[str, Value]) -> Value:
         if isinstance(target.func, ir.Func):
@@ -846,6 +949,8 @@ class Tracer:
             return self.call(func, this, self.bind(func.params, args, kwargs, func.module))
         if target.func is None or target.env is None:
             return NOTHING
+        if id(target.func) in self._stack:  # A nested function that calls itself.
+            return Value(frozenset().union(*(a.all_labels() for a in args)))
         if len(self._stack) >= _MAX_DEPTH + 4:
             for value in (*args, *kwargs.values(), *target.env.names.values()):
                 self.cut |= value.all_labels()
@@ -854,7 +959,7 @@ class Tracer:
         names.update(dict.fromkeys(target.func.params, NOTHING))
         names.update(zip(target.func.params, args, strict=False))
         env = replace(target.env, names=names)
-        self._stack.append(0)
+        self._stack.append(id(target.func))
         self._returned.append([])
         try:
             self._run(target.func.body, env)
@@ -1171,6 +1276,16 @@ class Tracer:
                 wheres.append(where)
         if wheres:
             return wheres
+        if self.project.language == "java":
+            plain = [v for v in (*args, *kwargs.values()) if v.func is None]
+            if "ByExample" in name:
+                return plain[-1:]
+            if re.match(r"(?i)update|modify|edit|merge|save", name):
+                # The other fields of an entity are its new values.
+                return [
+                    Value(v.labels.union((v.part("id") or NOTHING).labels)) if v.cls else v
+                    for v in plain
+                ]
         if (
             re.search(r"(?i)update|patch|modify|replace|^set", name)
             and self.project.language != "java"
@@ -1181,6 +1296,8 @@ class Tracer:
 
     def _derives(self, target: ir.Func, name: str) -> bool:
         """Spring Data builds the query from a name such as findByIdAndUserId."""
+        if re.search(r"By(Example|PrimaryKey)", name):  # MyBatis Generator
+            return target.body is None
         return (
             bool(re.search(r"By[A-Z]", name))
             and target.body is None
@@ -1287,6 +1404,12 @@ def _innermost(declared: str | None) -> str:
 
 def _outer(declared: str | None) -> str:
     return (declared or "").partition("<")[0].strip().rpartition(".")[2]
+
+
+def _with_part(value: Value, name: str, part: Value) -> Value:
+    parts = [(k, v) for k, v in value.parts if k != name]
+    made = compound([*parts, (name, part)], value.labels, value.cls)
+    return replace(made, checks=value.checks, static=value.static)
 
 
 def _property(name: str) -> str | None:

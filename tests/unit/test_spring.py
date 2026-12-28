@@ -502,7 +502,91 @@ class OrderController {
     assert row.ownership is Own.NOT_FOUND and row.path_checked
     assert [p.label for p in row.checked_params] == ["path:id"]
     # The caption under each piece of code follows from what the code shows.
-    shown = {e.shows: e.text for e in row.ownership_evidence}
-    assert "shops.findById" in shown["use"] and "getOwner" in shown["check"]
+    shown = [(e.shows, e.text) for e in row.ownership_evidence]
+    assert any(shows == "use" and "shops.findById" in text for shows, text in shown)
+    assert any(shows == "check" and "getOwner" in text for shows, text in shown)
     page = html_report.render(Result([row], 1, [], [], []))
     assert '<section id="partly"' in page and '<section id="first"' not in page
+
+
+EXAMPLE = {
+    "OrderMapper.java": """
+package app;
+interface OrderMapper {
+  List<Order> selectByExample(OrderExample example);
+  int updateByExampleSelective(Order row, OrderExample example);
+  int updateByPrimaryKey(Order row);
+}
+""",
+    "OrderExample.java": "package app;\nclass OrderExample { }\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "OrderExample e = new OrderExample();"
+            " e.createCriteria().andIdEqualTo(id).andOwnerIdEqualTo(me.getId());"
+            " return mapper.selectByExample(e);",
+            Own.FOUND,
+        ),
+        (
+            "OrderExample e = new OrderExample(); OrderExample.Criteria c = e.createCriteria();"
+            " c.andIdEqualTo(id); c.andOwnerIdEqualTo(me.getId());"
+            " return mapper.selectByExample(e);",
+            Own.FOUND,
+        ),
+        (
+            "OrderExample e = new OrderExample(); e.createCriteria().andIdEqualTo(id);"
+            " return mapper.selectByExample(e);",
+            Own.NOT_FOUND,
+        ),
+        # The user is a new value of the row here, not a condition.
+        (
+            "Order o = new Order(); o.setId(id); o.setOwnerId(me.getId());"
+            " return mapper.updateByPrimaryKey(o);",
+            Own.NOT_FOUND,
+        ),
+        (
+            "Order o = new Order(); o.setOwnerId(me.getId());"
+            " OrderExample e = new OrderExample(); e.createCriteria().andIdEqualTo(id);"
+            " return mapper.updateByExampleSelective(o, e);",
+            Own.NOT_FOUND,
+        ),
+    ],
+)
+def test_mybatis_examples(run: Analyze, body: str, expected: Own) -> None:
+    text = f"""
+package app;
+@RestController
+class OrderController {{
+  private OrderMapper mapper;
+  @GetMapping("/orders/{{id}}")
+  Object find(@PathVariable Long id, @AuthenticationPrincipal User me) {{ {body} }}
+}}
+"""
+    row = spring(run, {**EXAMPLE, "C.java": text})
+    assert row.ownership is expected, row.reasons
+
+
+@pytest.mark.parametrize(
+    ("dependency", "expected"),
+    [("shop-security", Auth.AUTHENTICATED), ("shop-security-docs", Auth.NO_CHECK_FOUND)],
+)
+def test_filter_rules_in_a_library_module(run: Analyze, dependency: str, expected: Auth) -> None:
+    java = "src/main/java/app/"
+    pom = "<project><artifactId>{}</artifactId>{}</project>"
+    needs = f"<dependency><artifactId>{dependency}</artifactId></dependency>"
+    application = "package app;\n@SpringBootApplication\nclass {} {{ }}\n"
+    files = {
+        "shop-security/pom.xml": pom.format("shop-security", ""),
+        f"shop-security/{java}Security.java": SIGNED_IN,
+        "shop-web/pom.xml": pom.format("shop-web", needs),
+        f"shop-web/{java}Web.java": application.format("Web"),
+        f"shop-web/{java}C.java": controller("return null;"),
+        "shop-jobs/pom.xml": pom.format("shop-jobs", ""),
+        f"shop-jobs/{java}Jobs.java": application.format("Jobs"),
+    }
+    row = run(files, "java_spring", "OrderController.find", "GET", "/orders/{id}")
+    assert row.auth_status is expected, row.reasons

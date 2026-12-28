@@ -326,7 +326,9 @@ class _Python(Lowering):
             case "parenthesized_expression" | "await" | "type":
                 return self.expr(next(iter(named(node)), None))
             case "call":
-                return self._call(node)
+                made = self._call(node)
+                parent = isinstance(made.func, ir.Name) and made.func.id == "super"
+                return made.func if parent else made
             case "comparison_operator":
                 return self._comparison(node)
             case "boolean_operator":
@@ -383,6 +385,10 @@ class _Python(Lowering):
             else:
                 args.append(self.expr(a))
         func = self.expr(node.child_by_field_name("function"))
+        if isinstance(func, ir.Other) and func.kind == "subscript" and func.children:
+            made = func.children[0]  # Repository[Order](session)
+            if (ir.simple_name(made) or "")[:1].isupper():
+                func = made
         at = (
             func.line
             if isinstance(func, ir.Name)

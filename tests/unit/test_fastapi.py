@@ -613,3 +613,117 @@ app.include_router(router)
 """,
     }
     assert service(run, files, "setting_doc", "/setting/{doc_id}").auth_status is expected
+
+
+VIEWS = {
+    "app/base.py": """
+from fastapi import Depends, HTTPException
+from .auth import current_user
+class Repository:
+    def __init__(self, session, model):
+        self.session = session
+        self.model = model
+class GroupRepository(Repository):
+    def __init__(self, session, model, *, group_id=None):
+        super().__init__(session, model)
+        self._group_id = group_id or None
+    @property
+    def group_id(self): return self._group_id
+    def get_one(self, value):
+        filters = {"id": value}
+        if self.group_id:
+            filters["group_id"] = self.group_id
+        return self.session.query(self.model).filter_by(**filters).one()
+    def anyone(self, value):
+        return self.session.query(self.model).filter_by(id=value).one()
+class AuditedRepository(GroupRepository):
+    def get_one(self, value):
+        return super().get_one(value)
+class Http[Schema]:
+    def __init__(self, repo): self.repo = repo
+    def get_one(self, value): return self.repo.get_one(value)
+class UserController:
+    user: User = Depends(current_user)
+    session: Session = Depends(open_session)
+""",
+    "app/auth.py": """
+from fastapi import Depends, HTTPException
+def current_user(token: str = Depends(OAuth2PasswordBearer(tokenUrl="t")), session=None) -> User:
+    user = session.query(User).filter_by(token=token).first()
+    if not user: raise HTTPException(401)
+    return user
+class RequirePermission:
+    def __init__(self, permission): self.permission = permission
+    def __call__(self, user: User = Depends(current_user)):
+        if not allowed(user, self.permission): raise HTTPException(403)
+def require(permission): return Depends(RequirePermission(permission))
+class Service:
+    def superuser(self, user):
+        if not user.is_active or not user.is_superuser: return None
+        return user
+def superuser(user: User = Depends(current_user)):
+    found = service().superuser(user)
+    if found is None: raise HTTPException(status_code=403)
+    return found
+class AdminRouter(APIRouter):
+    def __init__(self, **kwargs):
+        super().__init__(dependencies=[Depends(superuser)], **kwargs)
+""",
+}
+
+
+def view(run: Analyze, body: str, mark: str = "", base: str = "UserController") -> Row:
+    main = f"""
+from fastapi import Depends, FastAPI
+from .auth import require, AdminRouter, superuser
+from .base import AuditedRepository, GroupRepository, Http, UserController
+router = {"AdminRouter()" if base == "admin" else "APIRouter()"}
+@controller(router)
+class ItemController({"UserController" if base == "admin" else base}):
+    @cached_property
+    def repo(self): return AuditedRepository(self.session, Item, group_id=self.user.group_id)
+    @property
+    def http(self) -> Http[ItemOut]: return Http[ItemOut](self.repo)
+    @router.get("/items/{{item_id}}"{mark})
+    def read(self, item_id: int):
+        {body}
+app = FastAPI()
+app.include_router(router)
+"""
+    files = {**VIEWS, "app/main.py": main, "app/__init__.py": ""}
+    return run(files, "python_fastapi", "read", "GET", "/items/{item_id}")
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # Through a property, a generic wrapper, super() and two constructors.
+        ("return self.http.get_one(item_id)", Own.FOUND),
+        ("return self.repo.get_one(item_id)", Own.FOUND),
+        ("return self.repo.anyone(item_id)", Own.NOT_FOUND),
+        ("return self.plugin.run(item_id, self.user)", Own.UNKNOWN),
+    ],
+)
+def test_ownership_in_a_class_based_view(run: Analyze, body: str, expected: Own) -> None:
+    row = view(run, body)
+    assert row.auth_status is Auth.AUTHENTICATED
+    assert row.ownership is expected, row.reasons
+
+
+def test_access_of_a_class_based_view(run: Analyze) -> None:
+    body = "return self.repo.anyone(item_id)"
+    assert view(run, body, base="Plain").auth_status is Auth.NO_CHECK_FOUND
+    row = view(run, body, mark=', dependencies=[require("item:read")]')
+    assert (row.auth_status, row.roles) == (Auth.ROLE_BASED, "item:read")
+    # The dependency gets None from a service for everybody but superusers.
+    row = view(run, body, mark=", dependencies=[Depends(superuser)]")
+    assert (row.auth_status, row.roles) == (Auth.ROLE_BASED, "superuser")
+    assert view(run, body, base="admin").auth_status is Auth.ROLE_BASED
+
+
+def test_a_nested_function_that_calls_itself(run: Analyze) -> None:
+    body = """def visit(node):
+        for child in node: visit(child)
+    visit(tree)
+    return session.get(Item, item_id)"""
+    assert fastapi(run, body=body).ownership is Own.NOT_FOUND

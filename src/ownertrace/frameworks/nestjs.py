@@ -75,6 +75,8 @@ class _Metadata:
     unread: bool = False
     # The strings given to the decorator pass through a function before they are stored.
     through: bool = False
+    # SetMetadata(KEY, { admin: true, public: false })
+    options: tuple[tuple[str, tuple[str, ...] | bool | None], ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +101,7 @@ class NestJS:
         self._through: Evidence | None = None
         self._unresolved: set[str] = set()
         self._path_readers: dict[ir.Func, bool] = {}
+        self._key_options: dict[str, Evidence | None] = {}
         self._global: list[tuple[ir.Expr, ir.Module, Evidence]] = []
         self._middleware: list[_Applied] = []
         self._read_modules()
@@ -172,8 +175,13 @@ class NestJS:
                     elif expr.func.name == "forRoutes":
                         self._read_middleware(expr, module)
 
-    def _read_providers(self, expr: ir.Expr, module: ir.Module) -> None:
+    def _read_providers(self, expr: ir.Expr, module: ir.Module, depth: int = 0) -> None:
         for item in ir.walk(expr):
+            if isinstance(item, ir.Name) and depth < 4:
+                # providers: [...common], with const common = [{ provide: APP_GUARD, ... }]
+                shared = self.project.variable(module, item.id)
+                if shared is not None and isinstance(shared[1], ir.Other):
+                    self._read_providers(shared[1], shared[0], depth + 1)
             if not isinstance(item, ir.Dict):
                 continue
             entry = dict((k, v) for k, v in item.items if k)
@@ -181,8 +189,9 @@ class NestJS:
                 continue
             target = entry.get("useClass") or entry.get("useExisting")
             target = target or _built(entry.get("useFactory"))
-            if target is not None:
-                self._global.append((target, module, evidence(module, item.line)))
+            given = (target, module, evidence(module, item.line)) if target else None
+            if given is not None and given not in self._global:
+                self._global.append(given)
 
     def _read_middleware(self, call: ir.Call, module: ir.Module) -> None:
         excluded: list[ir.Expr] = []
@@ -418,6 +427,9 @@ class NestJS:
         return None
 
     def _value(self, args: tuple[ir.Expr, ...], module: ir.Module, place: Evidence) -> _Metadata:
+        if len(args) == 1 and isinstance(args[0], ir.Dict) and all(k for k, _ in args[0].items):
+            read = tuple((k or "", self._option(v, module)) for k, v in args[0].items)
+            return _Metadata((), False, place, any(v is None for _, v in read), options=read)
         constants = [a for a in args if isinstance(a, ir.Lit) and not isinstance(a.value, str)]
         texts = [self._names(a, module) for a in args if a not in constants]
         return _Metadata(
@@ -426,6 +438,55 @@ class NestJS:
             place,
             any(found is None for found in texts),
         )
+
+    def _for_api_keys(self, name: str) -> Evidence | None:
+        """if (auth.apiKey && !isGranted(permission)) throw: other logins skip the test."""
+        if name in self._key_options:
+            return self._key_options[name]
+        places: list[Evidence | None] = []
+        for cls in self.project.classes():
+            for method in cls.methods:
+                source = "\n".join(method.module.lines[method.line - 1 : method.end_line])
+                if name.lower() not in source.lower() or not _LOGIN.search(source):
+                    continue
+                for test, line, _ in denial(method.body or (), self.project, method.module):
+                    if test is None or name.lower() not in ir.text(test).lower():
+                        continue
+                    parts = [test]
+                    while isinstance(parts[0], ir.Binary) and parts[0].op == "and":
+                        parts = [parts[0].left, parts[0].right, *parts[1:]]
+                    key = any(_API_KEY.search(ir.simple_name(p) or "") for p in parts)
+                    places.append(evidence(method.module, line) if key else None)
+        found = places[0] if places and None not in places else None
+        self._key_options[name] = found
+        return found
+
+    def _option(self, expr: ir.Expr, module: ir.Module) -> tuple[str, ...] | bool | None:
+        if isinstance(expr, ir.Lit) and not isinstance(expr.value, str):
+            return bool(expr.value)
+        found = self._names(expr, module)
+        return None if found is None else tuple(found)
+
+    def _options(self, found: _Metadata) -> list[Requirement]:
+        """What { public: true } or { admin: true } says by the names of its options."""
+        place, items = found.evidence, list[Requirement]()
+        given = [(k, v) for k, v in found.options or () if v not in (False, ())]
+        for name, value in given:
+            if value is True and _PUBLIC_KEY.search(name):
+                return [Atom(Kind.PUBLIC, "", place)]
+        for name, value in given:
+            if value is True and re.search(r"(?i)admin|superuser|^owner$", name):
+                items.append(Atom(Kind.ROLE, name, place))
+            elif isinstance(value, tuple) and re.search(r"(?i)role", name):
+                items.append(roles(list(value), place))
+            elif value is not True and self._for_api_keys(name) is not None:
+                # The kind of API key a client needs is not a role of the user.
+                items.append(Atom(Kind.AUTHENTICATED, "", self._for_api_keys(name)))
+            else:
+                shown = "true" if value is True else ", ".join(value or ("a value",))
+                why = f"a login guard reads the option {name}: {shown}, and its effect was not seen"
+                items.append(Atom(Kind.UNKNOWN, f"{why} ({at(place)})", place))
+        return items
 
     def _names(self, expr: ir.Expr, module: ir.Module) -> list[str] | None:
         """Constant strings. A member of an enum outside the tree is shown as it is written."""
@@ -571,7 +632,13 @@ class NestJS:
             return None
         for key in self._keys(cls):
             found = metadata.get(key)
-            if found is not None and found.unread:
+            if found is not None and found.options is not None and not found.unread:
+                said = self._options(found)
+                if any(isinstance(i, Atom) and i.kind is Kind.PUBLIC for i in said):
+                    return said[0]
+                items += said
+                restricts = restricts or bool(said)
+            elif found is not None and found.unread:
                 why = f"the value of the metadata {key!r} cannot be read ({at(found.evidence)})"
                 items.append(Atom(Kind.UNKNOWN, why, found.evidence))
                 restricts = True
@@ -635,7 +702,7 @@ class NestJS:
                 items.append(Atom(Kind.AUTHENTICATED, "", own))
             elif re.search(r"return\s+(Boolean\(|!!)?[\w.()]*(user|isAuthenticated\(\))\b", source):
                 items.append(Atom(Kind.AUTHENTICATED, "", own))
-            elif not _NOT_AUTH.search(cls.name):
+            elif not _NOT_AUTH.search(cls.name) or _ACCESS_NAME.search(cls.name):
                 items.append(
                     Atom(Kind.UNKNOWN, f"cannot tell what {cls.name} requires ({at(own)})", own)
                 )
