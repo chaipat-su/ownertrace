@@ -21,11 +21,13 @@ body{font:14px/1.45 system-ui,sans-serif;margin:24px}
 h1{font-size:20px;margin:0 0 4px}p{margin:4px 0;color:var(--mute);max-width:80ch}
 .bar{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}
 input,select{font:inherit;padding:4px 8px}input{min-width:260px}
-.wrap{overflow-x:auto}table{border-collapse:collapse;width:100%}
-th,td{text-align:left;vertical-align:top;padding:6px 8px;border-bottom:1px solid var(--line)}
+.wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;min-width:1150px;table-layout:fixed}
+th,td{text-align:left;vertical-align:top;overflow-wrap:anywhere}
+th,td{padding:6px 8px;border-bottom:1px solid var(--line)}
 th{position:sticky;top:0;background:Canvas}
 code{font:12px/1.4 ui-monospace,monospace;overflow-wrap:anywhere}
-.path{min-width:220px}.why{min-width:320px}
+th:nth-child(1),th:nth-child(2){width:18%}th:nth-child(3),th:nth-child(6){width:128px}
+th:nth-child(4),th:nth-child(5){width:12%}summary{cursor:pointer;color:var(--mute)}
 .b{color:var(--bad);font-weight:600}.w{color:var(--warn);font-weight:600}.o{color:var(--ok);font-weight:600}
 ul{margin:0;padding-left:16px}li{margin:0 0 2px}.mute{color:var(--mute)}
 """
@@ -113,18 +115,21 @@ def _priority(row: Row) -> tuple[int, int]:
 
 def _row(row: Row) -> str:
     ids = ", ".join(p.label for p in row.id_params)
-    items = [f"<li>{_text(r)}</li>" for r in row.reasons]
-    items += [f"<li>access: {_place(e)}</li>" for e in row.auth_evidence]
+    reasons = "".join(f"<li>{_text(r)}</li>" for r in row.reasons)
+    items = [f"<li>access: {_place(e)}</li>" for e in row.auth_evidence]
     items += [f"<li>ownership: {_place(e)}</li>" for e in row.ownership_evidence]
+    evidence = (
+        f"<details><summary>Evidence ({len(items)})</summary><ul>{''.join(items)}</ul></details>"
+    )
     where = f"{row.file}:{row.line}" if row.file else ""
     return (
         f'<tr data-a="{row.auth_status.value}" data-o="{row.ownership.value}">'
-        f'<td class="path"><b>{_text(row.method)}</b> <code>{_text(row.path)}</code></td>'
+        f"<td><b>{_text(row.method)}</b> <code>{_text(row.path)}</code></td>"
         f'<td>{_text(row.handler)}<br><code class="mute">{_text(where)}</code></td>'
         f'<td class="{_AUTH.get(row.auth_status, "")}">{row.auth_status.value}</td>'
         f"<td>{_text(row.roles)}</td><td>{_text(ids)}</td>"
         f'<td class="{_OWNERSHIP.get(row.ownership, "")}">{row.ownership.value}</td>'
-        f'<td class="why"><ul>{"".join(items)}</ul></td></tr>'
+        f"<td><ul>{reasons}</ul>{evidence if items else ''}</td></tr>"
     )
 
 
