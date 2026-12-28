@@ -166,8 +166,12 @@ class _Python(Lowering):
     def _params(self, node: Node | None) -> tuple[ir.Param, ...]:
         found = []
         for p in named(node):
+            splat = p
+            if p.type == "typed_parameter":
+                splat = child(p, "dictionary_splat_pattern", "list_splat_pattern") or p
+            rest = {"dictionary_splat_pattern": "**", "list_splat_pattern": "*"}.get(splat.type, "")
             name = p.child_by_field_name("name") or (
-                p if p.type == "identifier" else child(p, "identifier")
+                p if p.type == "identifier" else child(splat, "identifier")
             )
             if name is None:
                 continue
@@ -183,6 +187,7 @@ class _Python(Lowering):
                     annotations,
                     self.expr(default) if default else None,
                     line(p),
+                    rest,
                 )
             )
         return tuple(found)

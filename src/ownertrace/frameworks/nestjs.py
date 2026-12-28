@@ -183,7 +183,7 @@ class NestJS:
             if isinstance(item, ir.Name) and depth < 4:
                 # providers: [...common], with const common = [{ provide: APP_GUARD, ... }]
                 shared = self.project.variable(module, item.id)
-                if shared is not None and isinstance(shared[1], ir.Other):
+                if shared is not None and isinstance(shared[1], ir.Other | ir.Dict):
                     self._read_providers(shared[1], shared[0], depth + 1)
             if not isinstance(item, ir.Dict):
                 continue
@@ -748,6 +748,8 @@ class NestJS:
         source = "\n".join(func.module.lines[func.line - 1 : func.end_line])
         if re.search(r"(?i)params?\b|\burl\b|originalUrl|\.path\b", source):
             return True
+        if re.search(r"(?i)\breq(uest)?(\?\.)?\[(?!['\"])", source):
+            return True  # request[place][name]
         # The whole request handed to a library, which may read anything from it.
         for expr in ir.walk(func.body or ()):
             if not isinstance(expr, ir.Call):

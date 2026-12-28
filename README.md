@@ -12,8 +12,8 @@ It works offline and never builds or runs the code it reads.
 
 | Framework | Access rules read | Ownership evidence |
 | --- | --- | --- |
-| Spring Boot (Java) | `SecurityFilterChain` rules in order, `@PreAuthorize`, `@PostAuthorize`, `@Secured`, `@RolesAllowed` | yes |
-| FastAPI (Python) | `Depends`, `Security`, router and application dependencies, role checkers | yes |
+| Spring Boot (Java) | `SecurityFilterChain` rules in order, `@PreAuthorize`, `@PostAuthorize`, `@Secured`, `@RolesAllowed`, Apache Shiro URL rules, logins from argument resolvers | yes |
+| FastAPI (Python) | `Depends`, `Security`, router and application dependencies, role checkers, `@requires` of Starlette | yes |
 | NestJS (TypeScript) | Guards, global guards, metadata, composed decorators, middleware | yes |
 
 ## Use
@@ -48,6 +48,10 @@ Without an output option, the command prints a summary. `--force` replaces exist
 - `UNKNOWN` always has a reason. The tool does not guess when code cannot be followed.
 - `ROLE_BASED` with a reason means that an ordinary user is refused, but that part of the rule
   could not be read.
+
+**On code it has not seen before, the tool still makes mistakes.** In the last blind test, 17 of 54
+access results and 4 of 54 ownership results were wrong before the causes were fixed. Treat
+`NO_CHECK_FOUND` for a whole application as a sign that its access rules were not recognized.
 
 Measured results are in [docs/evaluation.md](docs/evaluation.md), the method and the research
 behind it in [docs/method.md](docs/method.md), and the known gaps in

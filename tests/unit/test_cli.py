@@ -148,3 +148,13 @@ def test_reports_are_not_written_into_the_scanned_tree(
     code = main(["scan", str(tmp_path / "src"), "--routes", str(routes), "--json", str(target)])
     assert code == 2 and not target.exists()
     assert "inside the scanned tree" in capsys.readouterr().err
+
+
+def test_a_closed_pipe_is_not_a_crash(tmp_path, monkeypatch, capfd) -> None:  # type: ignore[no-untyped-def]
+    def closed(*_: object) -> int:
+        raise BrokenPipeError
+
+    monkeypatch.setattr("ownertrace.cli._check", closed)
+    monkeypatch.setattr("ownertrace.cli.os.dup2", lambda *_: 0)
+    assert main(["check", str(tmp_path)]) == 1
+    assert capfd.readouterr().err == ""

@@ -847,3 +847,132 @@ def test_a_body_that_is_one_of_several_models(run: Analyze) -> None:
     )
     assert {p.label for p in row.id_params} == {"body:order_id", "body:gift_id"}
     assert row.ownership is Own.NOT_FOUND
+
+
+def starlette(run: Analyze, mark: str, ending: str, setup: str = "configure(app)") -> Row:
+    files = {
+        "app/main.py": f"""
+from fastapi import FastAPI
+from app.setup import configure
+app = FastAPI()
+def start():
+    {setup}
+""",
+        "app/setup.py": f"""
+from starlette.middleware.authentication import AuthenticationMiddleware
+from starlette.authentication import AuthenticationBackend
+from app.routes import router
+class Backend(AuthenticationBackend):
+    async def authenticate(self, request):
+        token = request.headers.get("Authorization")
+        if token == "bad":
+            raise HTTPException(status_code=401)
+        {ending}
+def configure(application):
+    application.include_router(router)
+    application.add_middleware(AuthenticationMiddleware, backend=Backend())
+""",
+        "app/routes.py": f"""
+from fastapi import APIRouter, Request
+from starlette.authentication import requires
+router = APIRouter()
+@router.get("/items/{{item_id}}")
+{mark}
+def read(request: Request, item_id: int):
+    return session.get(Item, item_id)
+""",
+    }
+    return run(files, "python_fastapi", "read", "GET", "/items/{item_id}")
+
+
+NOBODY = "return AuthCredentials(), UnauthenticatedUser()"
+
+
+@pytest.mark.parametrize(
+    ("mark", "ending", "expected", "roles"),
+    [
+        ('@requires(["authenticated"])', NOBODY, Auth.AUTHENTICATED, ""),
+        ('@requires("premium")', NOBODY, Auth.ROLE_BASED, "scope:premium"),
+        ("@requires(SCOPES)", NOBODY, Auth.UNKNOWN, ""),
+        # The middleware only says who is calling and refuses nobody.
+        ("", NOBODY, Auth.NO_CHECK_FOUND, ""),
+        ("", "return await self.lookup(token)", Auth.UNKNOWN, ""),
+    ],
+)
+def test_starlette_authentication(
+    run: Analyze, mark: str, ending: str, expected: Auth, roles: str
+) -> None:
+    row = starlette(run, mark, ending)
+    assert (row.auth_status, row.roles) == (expected, roles), row.reasons
+
+
+def test_routes_added_by_a_function_that_nobody_calls(run: Analyze) -> None:
+    row = starlette(run, "", NOBODY, "pass")
+    assert row.auth_status is Auth.UNKNOWN
+    assert any("reaches the application" in r for r in row.reasons)
+
+
+@pytest.mark.parametrize(
+    ("condition", "own", "noted"),
+    [
+        ("await actor.is_member(item.team_id)", Own.FOUND, True),
+        ("actor.is_owner", Own.NOT_FOUND, True),
+    ],
+)
+def test_a_policy_and_a_provider_object(
+    run: Analyze, condition: str, own: Own, noted: bool
+) -> None:
+    files = {
+        "app/main.py": f"""
+from fastapi import FastAPI, Security
+from app.security import auth
+from app.models import Item, User
+app = FastAPI()
+class ItemPolicy:
+    @classmethod
+    def read(cls, item: Item):
+        async def is_allowed(actor: User) -> bool:
+            return {condition}
+        return is_allowed
+async def authorize(actor: User, action):
+    if not await action(actor):
+        raise ForbiddenError()
+@app.get("/items/{{item_id}}")
+async def read(item_id: int, db: Db, me: User = Security(auth.get_current_user)):
+    item = await Item.get_by(db, id=item_id)
+    await authorize(me, ItemPolicy.read(item))
+    return item
+""",
+        "app/security.py": """
+from fastapi import Depends
+from fastapi.security import APIKeyHeader
+class KeyBackend:
+    scheme = APIKeyHeader(name="X-Key", auto_error=False)
+class Provider:
+    @classmethod
+    def create(cls):
+        return Provider()
+    async def get_current_user(self, key: str = Depends(KeyBackend.scheme)) -> "User":
+        user = await self.find(key)
+        if not user:
+            raise UnauthorizedError()
+        return user
+auth = Provider.create()
+""",
+        "app/models.py": """
+class Base(DeclarativeBase):
+    @classmethod
+    async def get_by(cls, db: Db, **conditions):
+        return (await db.execute(select(cls).filter_by(**conditions))).scalar_one_or_none()
+class Item(Base):
+    team_id: Mapped[int]
+class Member(Base):
+    user_id: Mapped[int]
+class User(Base):
+    async def is_member(self, team_id: int) -> bool:
+        return await Member.get_by(self.session, team_id=team_id, user_id=self.id) is not None
+""",
+    }
+    row = run(files, "python_fastapi", "read", "GET", "/items/{item_id}")
+    assert (row.auth_status, row.ownership) == (Auth.AUTHENTICATED, own), row.reasons
+    assert any("authorize() in the handler" in r for r in row.reasons) is noted

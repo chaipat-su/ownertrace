@@ -162,6 +162,8 @@ class Param:
     annotations: tuple[Annotation, ...]
     default: Expr | None
     line: int
+    # "*" for *args and "**" for **kwargs of Python.
+    rest: str = ""
 
 
 @dataclass(slots=True, eq=False)

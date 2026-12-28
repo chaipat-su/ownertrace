@@ -85,7 +85,12 @@ _LOGIN_HOLDER = re.compile(
 )
 _HELD_USER = re.compile(
     r"^get((Current|Login|Sys|Auth|Token)?(User|Member|Account|Login)(Id|Name|Info|Detail\w*|AsLong|"
-    r"AsString)?)?$|^(currentUser|user|loginUser)(Id)?$"
+    r"AsString)?)?$|^(currentUser|user|loginUser)(Id)?$|^get(Subject|Principal)$"
+)
+# A call in a handler that may turn away some of the users who are signed in.
+_DECIDES = re.compile(
+    r"^(authorize|enforce|(check|require|ensure|assert|verify)_?\w*"
+    r"([Aa]ccess|[Pp]ermission|[Rr]ole|[Aa]dmin|[Aa]llowed|[Aa]uthori[sz]))\w*$"
 )
 # Names of functions that decide about access. They are never called harmless.
 _ACCESS_TEST = re.compile(
@@ -218,6 +223,7 @@ class Tracer:
         # Labels that reached a data access in any role, also as a new column value.
         self.used: set[str] = set()
         # Labels that went into calls which were not followed because of a limit.
+        self.decisions: list[tuple[str, Evidence]] = []
         self.cut: set[str] = set()
         self._steps = 0
         self._stack: list[int] = []
@@ -236,6 +242,7 @@ class Tracer:
         reasons: list[str] = []
         missing: list[IdParam] = []
         unused: list[IdParam] = []
+        unread: dict[str, list[IdParam]] = {}
         unknown = False
         touched = self.used.union(*(labels for _, labels, _ in self.accesses))
         for param in params:
@@ -259,7 +266,7 @@ class Tracer:
                 unknown = True
                 place, why = opaque[0]
                 unclear.append(place)
-                reasons.append(f"{param.name}: {why}")
+                unread.setdefault(why, []).append(param)
             elif {param.label, _obj(param.label), _EVERYTHING} & self.cut:
                 unknown = True
                 reasons.append(f"{param.name}: analysis limit reached")
@@ -267,6 +274,7 @@ class Tracer:
                 unused.append(param)
             else:
                 missing.append(param)
+        reasons += [f"{_listed(some)}: {why}" for why, some in unread.items()]
         if len(unused) == len(params):
             missing, unused = unused, []
         if missing and self.unlinked:
@@ -411,6 +419,11 @@ class Tracer:
                 bound[param.name] = replace(
                     value_, cls=self.project.type_class(env_module, param.type)
                 )
+            if param.rest == "**":
+                known = {p.name for p in params}
+                left = [(k, _plain(v)) for k, v in kwargs.items() if k not in known]
+                if left:
+                    bound[param.name] = compound(left)
         return bound
 
     # Statements
@@ -579,6 +592,10 @@ class Tracer:
                 return Value(
                     func=ir.Lambda(("$it",), (ir.Return(call, expr.line),), expr.line), env=env
                 )
+            case ir.Other(kind="subscript_expression", children=(base, *_, key)) if self._picked(
+                base, key, env
+            ):  # A node between the two stands for the ?. of request.params?.[name]
+                return NOTHING
             case ir.Other():
                 values = [self.eval(c, env) for c in expr.children]
                 merged = join(values)
@@ -587,6 +604,24 @@ class Tracer:
                 # Keep the items apart: "id=? and user=?" is not the same as one mixed value.
                 flat = [(f"#{i}", Value(v.all_labels())) for i, v in enumerate(values[:50])]
                 return replace(merged, text=None, parts=(*merged.parts, *flat))
+
+    def _picked(self, base: ir.Expr, key: ir.Expr, env: Env) -> bool:
+        """request.params[name], where the name is decided at run time.
+
+        Which ID the code reads then is not known, so none of them counts as checked.
+        """
+        if self.project.language != "typescript" or isinstance(key, ir.Lit):
+            return False
+        if isinstance(base, ir.Other) and base.kind == "subscript_expression":
+            return self._picked(base.children[0], base.children[-1], env)
+        request = self._quiet(base, env)
+        if not any(k == "params" or v.labels == {f"path:{k}"} for k, v in request.parts):
+            return False
+        if self._quiet(key, env).text is not None:
+            return False
+        place = self.evidence(env.module, base.line)
+        self.opaque(request.all_labels(), place, "which ID the code reads is decided at run time")
+        return True
 
     def _name(self, expr: ir.Name, env: Env) -> Value:
         name = expr.id
@@ -771,6 +806,10 @@ class Tracer:
             if _LOGIN_HOLDER.search(expr.func.obj.id) and _HELD_USER.match(name):
                 return CURRENT_USER  # AuthUserContext.get(), SecurityUtils.getUserId()
         made = self._apply(expr, env)
+        if len(self._stack) == 1 and _DECIDES.match(name):
+            given = [self._quiet(a, env) for a in expr.args]
+            if any(USER in v.labels and not _params(v.labels) for v in given):
+                self.decisions.append((name, self.evidence(env.module, expr.line)))
         if _ACCESS_TEST.search(name):
             labels = frozenset().union(*(self._quiet(a, env).all_labels() for a in expr.args))
             seen = set(self.found).union(self.unresolved, *(c.covers for c in self.pending))
@@ -778,6 +817,20 @@ class Tracer:
             why = f"{name}() looks like an access check, but how it decides was not seen"
             self.opaque(frozenset(labels - seen), place, why)
         return made
+
+    def _given(self, expr: ir.Call, env: Env) -> tuple[list[Value], dict[str, Value]]:
+        args: list[Value] = []
+        kwargs = {k: self.eval(v, env) for k, v in expr.kwargs}
+        for item in expr.args:
+            value = self.eval(item, env)
+            named = [(k, v) for k, v in value.parts if not k.startswith("#")]
+            if isinstance(item, ir.Other) and item.kind == "dictionary_splat" and named:
+                # query.filter_by(**conditions), with conditions = {"id": id, "user_id": user.id}
+                kwargs = {**dict(named), **kwargs}
+                if not value.labels:
+                    continue
+            args.append(value)
+        return args, kwargs
 
     def _quiet(self, expr: ir.Expr, env: Env) -> Value:
         """What is known of a simple argument, without evaluating calls a second time."""
@@ -797,8 +850,7 @@ class Tracer:
             receiver = self.eval(func.obj, env)
             if isinstance(func.obj, ir.Name) and func.obj.id == "super":
                 receiver = env.this
-        args = [self.eval(a, env) for a in expr.args]
-        kwargs = {k: self.eval(v, env) for k, v in expr.kwargs}
+        args, kwargs = self._given(expr, env)
         parent = isinstance(func, ir.Name) and name == "super"
         if name == "__init__" and isinstance(func, ir.Attr):
             parent = ir.simple_name(func.obj) == "super"

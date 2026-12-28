@@ -14,6 +14,7 @@ from ownertrace.core.requirement import All, AnyOf, Atom, Kind, Negation, Requir
 from ownertrace.frameworks import spel
 from ownertrace.frameworks.base import (
     add_path_ids,
+    at,
     body_value,
     evidence,
     find_handler,
@@ -21,6 +22,7 @@ from ownertrace.frameworks.base import (
     set_auth,
     set_ownership,
 )
+from ownertrace.frameworks.shiro import ShiroRules, read_shiro
 from ownertrace.frameworks.spring_filters import Chain, FilterChains
 from ownertrace.io.reader import SourceTree, UnsafePath
 from ownertrace.lang import ir
@@ -48,6 +50,10 @@ _AUTH_WORDS = re.compile(
     r"(?i)unauthorized|forbidden|\b40[13]\b|sendError|authenticat|permission|token"
 )
 
+# A resolver that looks up who is calling, and one that stops when nobody is.
+_TOKEN = re.compile(r"(?i)token|session|authorization|principal|SecurityContext|getCurrent")
+_GIVES_UP = re.compile(r"\bthrow\b|\w*Exception\.\w+\(|\bAssert\.\w+\(")
+
 
 class Spring:
     technology = "java_spring"
@@ -57,6 +63,7 @@ class Spring:
         self.project = project
         self._read_method_security()
         self.filters = FilterChains(project, self._filter_spel)
+        self._shiro = read_shiro(project)
         self._context_paths = _context_paths(tree)
         self._builds = _build_files(tree)
         self._hooks = [
@@ -64,6 +71,11 @@ class Spring:
             if _WEB_HOOKS.intersection(project.external_bases(c))
             and any(_AUTH_WORDS.search(line) for line in c.module.lines[c.line - 1 : c.end_line])
         ]  # fmt: skip
+        self._resolvers = [
+            c
+            for c in project.classes()
+            if "HandlerMethodArgumentResolver" in project.external_bases(c)
+        ]
         self._aspects = [
             (c, m)
             for c in project.classes()
@@ -105,6 +117,7 @@ class Spring:
         method_rule = self._method_requirement(row, func, cls, args, returned, tracer)
         parts = [r for r in (requirement, method_rule) if r is not None]
         parts += self._foreign_annotations(func, cls)
+        parts += self._resolved_logins(func)
         set_auth(row, All(tuple(parts)) if len(parts) > 1 else (parts[0] if parts else None))
         if row.auth_status is AuthStatus.NO_CHECK_FOUND:
             self._explain_missing(row, func)
@@ -135,7 +148,11 @@ class Spring:
         kind = (param.type or "").partition("<")[0].rpartition(".")[2]
         cls = self.project.type_class(func.module, param.type)
         marks = {a.name: a for a in param.annotations}
-        if self._is_principal(param, func.module) or kind in _PRINCIPALS:
+        resolver = self._login_resolver(param, func.module)
+        by_login = resolver is not None and _TOKEN.search(
+            "\n".join(resolver.module.lines[resolver.line - 1 : resolver.end_line])
+        )
+        if by_login or self._is_principal(param, func.module) or kind in _PRINCIPALS:
             return Value(frozenset({"user"}), cls=cls)
         if "PathVariable" in marks:
             name = self._named(marks["PathVariable"], param, func.module)
@@ -176,6 +193,45 @@ class Spring:
                 return True
         return False
 
+    def _login_resolver(self, param: ir.Param, module: ir.Module) -> ir.Func | None:
+        """resolveArgument() that fills a parameter marked with an annotation of the project.
+
+        login(@TokenToUser User user) asks for a login when the resolver refuses to go on
+        without one.
+        """
+        for mark in param.annotations:
+            declared = self.project.resolve(module, mark.name)
+            if not isinstance(declared, ir.Class):
+                continue
+            for cls in self._resolvers:
+                supports = next(iter(cls.named("supportsParameter")), None)
+                if supports is None or not _speaks_of(supports, mark.name):
+                    continue
+                return next(iter(cls.named("resolveArgument")), None)
+        return None
+
+    def _resolved_logins(self, func: ir.Func) -> list[Requirement]:
+        found: list[Requirement] = []
+        for param in func.params:
+            resolver = self._login_resolver(param, func.module)
+            if resolver is None:
+                continue
+            source = "\n".join(resolver.module.lines[resolver.line - 1 : resolver.end_line])
+            place = evidence(resolver.module, resolver.line)
+            if not _TOKEN.search(source):
+                continue
+            if not _GIVES_UP.search(source):
+                why = f"{resolver.qualified} reads a login, but may go on without one ({at(place)})"
+                found.append(Atom(Kind.UNKNOWN, why, place))
+                continue
+            line = next(
+                n
+                for n in range(resolver.line, resolver.end_line + 1)
+                if _GIVES_UP.search(resolver.module.lines[n - 1])
+            )
+            found.append(Atom(Kind.AUTHENTICATED, "", evidence(resolver.module, line)))
+        return found
+
     # Filter layer
 
     def _filter_requirement(self, row: Row, route: Route) -> Requirement | None:
@@ -192,6 +248,12 @@ class Spring:
             for note in decision.notes:
                 row.review(note)
             return decision.requirement
+        shiro = self._shiro_for(file)
+        if shiro is not None:
+            decided = shiro.decide(path)
+            if decided is None:
+                row.review(f"no Shiro rule covers this path (rules at {at(shiro.evidence)})")
+            return decided
         build = self._build_for(file)
         if build is not None:
             place, text = build
@@ -215,6 +277,13 @@ class Spring:
                 place_,
             )
         return None
+
+    def _shiro_for(self, file: str) -> ShiroRules | None:
+        root = _source_root(file)
+        own = [r for r in self._shiro if _source_root(r.module.path) == root]
+        seen = self._libraries(file) if not own else set()
+        own = own or [r for r in self._shiro if _source_root(r.module.path).rstrip("/") in seen]
+        return own[0] if len(own) == 1 else None
 
     def _from_libraries(self, file: str) -> list[Chain]:
         """Chains of modules this application is built from, such as a shared security module."""
@@ -465,7 +534,10 @@ class Spring:
 
     def _explain_missing(self, row: Row, func: ir.Func) -> None:
         hooks = [
-            h for h in self._hooks if _source_root(h.module.path) == _source_root(func.module.path)
+            h
+            for h in self._hooks
+            if _source_root(h.module.path) == _source_root(func.module.path)
+            and not any(_speaks_of(r.func, h.name) for r in self._shiro)
         ]
         if hooks:
             row.auth_status = AuthStatus.UNKNOWN
@@ -654,6 +726,11 @@ def _is_user(expr: ir.Expr, module: ir.Module) -> bool:
             "ReactiveSecurityContextHolder",
         )
     return False
+
+
+def _speaks_of(func: ir.Func, name: str) -> bool:
+    source = "\n".join(func.module.lines[func.line - 1 : func.end_line])
+    return bool(re.search(rf"\b{re.escape(name)}\b", source))
 
 
 def _is_simple(kind: str) -> bool:

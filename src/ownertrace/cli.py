@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections import Counter
 from collections.abc import Sequence
@@ -27,7 +28,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         tree = SourceTree(args.path, Limits(max_file_bytes=args.max_file_bytes))
     except (OSError, ValueError, RuntimeError) as error:
         return _fail(f"cannot open {args.path}: {error}")
-    return _check(tree, args) if args.command == "check" else _scan(tree, args)
+    try:
+        return _check(tree, args) if args.command == "check" else _scan(tree, args)
+    except BrokenPipeError:  # ownertrace scan ... | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
 
 
 def _arguments() -> argparse.ArgumentParser:

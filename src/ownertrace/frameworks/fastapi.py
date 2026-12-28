@@ -111,6 +111,8 @@ class FastAPI:
         self._routers: dict[tuple[str, str], _Router] = {}
         self._middleware: list[Evidence] = []
         self._path = ""
+        # Functions that receive the application or a router and add routers to it.
+        self._handed: dict[str, tuple[ir.Func, str]] = {}
         self._read_routers()
 
     def analyze(self, route: Route) -> Row:
@@ -131,6 +133,9 @@ class FastAPI:
         for chain in chains:
             found.append(self._combine([*chain, *declared, *self._parameter_dependencies(func)]))
         requirement = found[0]
+        required = self._requires(func)
+        if required:
+            requirement = All((*required, *([requirement] if requirement else ())))
         if len({(status(r), render_roles(r)) for r in found}) > 1:
             requirement = Atom(
                 Kind.UNKNOWN, "the router is included more than once with different dependencies"
@@ -150,9 +155,10 @@ class FastAPI:
             else:
                 row.review("no security dependency was found")
         elif row.auth_status is AuthStatus.AUTHENTICATED:
-            self._explain_presence(
-                row, [*chains[0], *declared, *self._parameter_dependencies(func)]
-            )
+            if not required:
+                self._explain_presence(
+                    row, [*chains[0], *declared, *self._parameter_dependencies(func)]
+                )
             self._explain_inline(row, func)
 
         binder = _Binder(self, route.path)
@@ -234,6 +240,29 @@ class FastAPI:
                 for mark in func.annotations:
                     if mark.name == "middleware" and self._rejects(func):
                         self._middleware.append(evidence(module, mark.line))
+        self._link_handed(self._handed)
+
+    def _link_handed(self, handed: dict[str, tuple[ir.Func, str]]) -> None:
+        """configure_routes(app): the parameter of the function is the application."""
+        for module in self.project.modules.values() if handed else ():
+            scopes: list[tuple[ir.Func | None, tuple[ir.Stmt, ...]]] = [
+                (None, tuple(module.statements)),
+                *((f, f.body or ()) for f in self._functions(module)),
+            ]
+            for scope, body in scopes:
+                for call in ir.walk(body):
+                    if not isinstance(call, ir.Call) or ir.simple_name(call.func) not in handed:
+                        continue
+                    func, param = handed[ir.simple_name(call.func) or ""]
+                    if self._symbol(call.func, module) is not func:
+                        continue
+                    place = next(i for i, p in enumerate(func.params) if p.name == param)
+                    given = dict(call.kwargs).get(param)
+                    given = given or (call.args[place] if place < len(call.args) else None)
+                    key = self._router_key(given, module, scope) if given else None
+                    if key is not None:
+                        router = self._routers[(func.module.path, f"{func.name}.{param}")]
+                        router.parents.append((key, []))
 
     def _functions(self, module: ir.Module) -> list[ir.Func]:
         tops = [
@@ -323,6 +352,11 @@ class FastAPI:
         included = call.args[0] if call.args else dict(call.kwargs).get("router")
         if func.name == "include_router" and included is not None:
             child = self._routers.get(self._router_key(included, module, scope) or ("", ""))
+            name = func.obj.id if isinstance(func.obj, ir.Name) else ""
+            if scope is not None and any(p.name == name for p in scope.params):
+                key = (module.path, f"{scope.name}.{name}")
+                self._routers.setdefault(key, _Router(module, key[1]))
+                self._handed[scope.name] = (scope, name)
             parent = self._router_key(func.obj, module, scope) or (module.path, ir.text(func.obj))
             if child is not None:
                 child.parents.append((parent, self._listed(call, module)))
@@ -331,11 +365,39 @@ class FastAPI:
             cls = self.project.resolve(module, name)
             if _OTHER_MIDDLEWARE.search(name):
                 return
+            if name == "AuthenticationMiddleware" and cls is None:
+                backend = self._backend(call, module)
+                if backend is not None and _lets_anybody_in(backend):
+                    return  # It only says who is calling. @requires is what refuses.
             if isinstance(cls, ir.Class):
                 if any(self._rejects(m) for m in cls.methods):
                     self._middleware.append(evidence(module, call.line))
             elif re.search(r"(?i)auth(?!or)", name):
                 self._middleware.append(evidence(module, call.line))
+
+    def _backend(self, call: ir.Call, module: ir.Module) -> ir.Func | None:
+        """authenticate() of AuthenticationMiddleware(backend=Backend()) of Starlette."""
+        given = dict(call.kwargs).get("backend")
+        cls = self._symbol(given.func, module) if isinstance(given, ir.Call) else None
+        found = self.project.method(cls, "authenticate", 1) if isinstance(cls, ir.Class) else None
+        return found if isinstance(found, ir.Func) else None
+
+    def _requires(self, func: ir.Func) -> list[Requirement]:
+        """@requires(["authenticated"]) of starlette.authentication."""
+        found: list[Requirement] = []
+        for mark in func.annotations:
+            source = self.project.import_source(func.module, mark.name)
+            if mark.name != "requires" or source != "starlette.authentication":
+                continue
+            place = evidence(func.module, mark.line)
+            scopes = self.project.strings(func.module, mark.arg("value", "scopes"))
+            if not scopes:
+                found.append(Atom(Kind.UNKNOWN, f"cannot read @requires at {at(place)}", place))
+            for scope in scopes or ():
+                login = scope == "authenticated"
+                kind = Kind.AUTHENTICATED if login else Kind.ROLE
+                found.append(Atom(kind, "" if login else f"scope:{scope}", place))
+        return found
 
     def _rejects(self, func: ir.Func) -> bool:
         lines = func.module.lines[func.line - 1 : func.end_line]
@@ -597,6 +659,12 @@ class FastAPI:
             return _Callable(symbol, line, module)
         if isinstance(symbol, ir.Class):
             return self._class_callable(symbol, line, module)
+        holder = self._symbol(expr.obj, module) if isinstance(expr, ir.Attr) else None
+        if isinstance(holder, ir.Class):
+            held = self.project.field(holder, name)
+            if held is not None and held.value is not None:
+                # Depends(ApiKeyBackend.scheme)
+                return self._resolve(held.value, holder.module, line, {}, depth + 1)
         return _Callable(None, line, module, external=ir.text(expr))
 
     def _resolve_call(
@@ -696,13 +764,30 @@ class FastAPI:
         if isinstance(expr, ir.Name):
             return self.project.resolve(module, expr.id)
         if isinstance(expr, ir.Attr):
-            owner = self._symbol(expr.obj, module)
+            owner = self._symbol(expr.obj, module) or self._instance(expr.obj, module)
             if isinstance(owner, ir.Module):
                 return self.project.resolve(owner, expr.name)
             if isinstance(owner, ir.Class):
                 found = self.project.method(owner, expr.name, 0)
                 return found if isinstance(found, ir.Func) else None
         return None
+
+    def _instance(self, expr: ir.Expr, module: ir.Module) -> ir.Class | None:
+        """The class of a module-level object: auth = Provider() or Provider.create()."""
+        held = self.project.variable(module, expr.id) if isinstance(expr, ir.Name) else None
+        if held is None or not isinstance(held[1], ir.Call):
+            return None
+        made = self._symbol(held[1].func, held[0])
+        if isinstance(made, ir.Func):
+            for stmt in ir.walk_statements(made.body or ()):
+                value = stmt.value if isinstance(stmt, ir.Return) else None
+                if isinstance(value, ir.Call):
+                    text = ir.simple_name(value.func)
+                    if text == "cls":
+                        return made.owner
+                    built = self._symbol(value.func, made.module)
+                    return built if isinstance(built, ir.Class) else None
+        return made if isinstance(made, ir.Class) else None
 
     def _class_callable(self, cls: ir.Class, line: int, module: ir.Module) -> _Callable | None:
         found = self.project.method(cls, "__init__", 0)
@@ -965,6 +1050,17 @@ class _Binder:
         if param not in self.ids:
             self.ids.append(param)
         return Value(frozenset({param.label}))
+
+
+def _lets_anybody_in(authenticate: ir.Func) -> bool:
+    """A Starlette backend that answers "nobody" instead of raising."""
+    for stmt in ir.walk_statements(authenticate.body or ()):
+        if isinstance(stmt, ir.Return):
+            text = ir.text(stmt.value)
+            nothing = stmt.value is None or isinstance(stmt.value, ir.Lit) and not stmt.value.value
+            if nothing or "UnauthenticatedUser" in text:
+                return True
+    return False
 
 
 def _on_self(test: ir.Expr | None) -> bool:

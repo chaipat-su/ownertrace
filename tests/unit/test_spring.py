@@ -680,3 +680,133 @@ class OrderController {{
     }
     row = spring(run, {**helpers, "C.java": text})
     assert row.ownership is expected, row.reasons
+
+
+SHIRO = """
+package app;
+import org.apache.shiro.spring.web.ShiroFilterFactoryBean;
+@Configuration
+class ShiroConfig {{
+  @Bean ShiroFilterFactoryBean filter() {{
+    ShiroFilterFactoryBean bean = new ShiroFilterFactoryBean();
+    Map<String, Filter> filters = new HashMap<>();
+    filters.put("jwt", new JwtFilter());
+    Map<String, String> rules = new {map}<>();
+    {rules}
+    bean.setFilterChainDefinitionMap(rules);
+    return bean;
+  }}
+}}
+"""
+
+
+@pytest.mark.parametrize(
+    ("rules", "kind", "expected", "roles"),
+    [
+        ('rules.put("/orders/**", "authc");', "LinkedHashMap", Auth.AUTHENTICATED, ""),
+        (
+            'rules.put("/orders/*", "authc,perms[order:read]");',
+            "LinkedHashMap",
+            Auth.ROLE_BASED,
+            "order:read",
+        ),
+        (
+            'rules.put("/orders/*", "roles[a,b]");',
+            "LinkedHashMap",
+            Auth.ROLE_BASED,
+            "a AND b",
+        ),
+        # The first pattern that fits decides.
+        (
+            'rules.put("/orders/**", "anon"); rules.put("/**", "authc");',
+            "LinkedHashMap",
+            Auth.PUBLIC,
+            "",
+        ),
+        # /admin/* does not reach any deeper, and nothing else covers the path.
+        ('rules.put("/*", "authc");', "LinkedHashMap", Auth.NO_CHECK_FOUND, ""),
+        # What cannot be read stays unknown.
+        ('rules.put("/**", "jwt");', "LinkedHashMap", Auth.UNKNOWN, ""),
+        ('rules.put("/**", "authc");', "HashMap", Auth.UNKNOWN, ""),
+        ('rules.put("/orders/1", "authc");', "LinkedHashMap", Auth.UNKNOWN, ""),
+        (
+            'if (strict) { rules.put("/**", "authc"); }',
+            "LinkedHashMap",
+            Auth.UNKNOWN,
+            "",
+        ),
+        (
+            'for (Rule r : dao.all()) { rules.put(r.getUrl(), "perms[" + r.getCode() + "]"); }'
+            ' rules.put("/**", "authc");',
+            "LinkedHashMap",
+            Auth.UNKNOWN,
+            "",
+        ),
+    ],
+)
+def test_shiro_rules(run: Analyze, rules: str, kind: str, expected: Auth, roles: str) -> None:
+    files = {
+        "Security.java": SHIRO.format(map=kind, rules=rules),
+        "C.java": controller("return repo.findById(id);"),
+    }
+    row = spring(run, files)
+    assert (row.auth_status, row.roles) == (expected, roles), row.reasons
+    assert row.auth_evidence or expected is Auth.NO_CHECK_FOUND
+
+
+RESOLVER = """
+package app;
+class LoginResolver implements HandlerMethodArgumentResolver {{
+  public boolean supportsParameter(MethodParameter p) {{
+    return p.hasParameterAnnotation(TokenToUser.class);
+  }}
+  public Object resolveArgument(MethodParameter p, NativeWebRequest request) {{
+    {body}
+  }}
+}}
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "expected", "own"),
+    [
+        (
+            'User u = users.byToken(request.getHeader("token"));'
+            ' if (u == null) { throw new ShopException("sign in"); } return u;',
+            Auth.AUTHENTICATED,
+            Own.FOUND,
+        ),
+        # Nobody is turned away, so the caller may be null.
+        (
+            'return users.byToken(request.getHeader("token"));',
+            Auth.UNKNOWN,
+            Own.FOUND,
+        ),
+        # This one has nothing to do with a login.
+        ("return new Page(1);", Auth.NO_CHECK_FOUND, Own.UNKNOWN),
+    ],
+)
+def test_a_login_from_an_argument_resolver(
+    run: Analyze, body: str, expected: Auth, own: Own
+) -> None:
+    text = """
+package app;
+@RestController
+class OrderController {
+  private OrderRepository repo;
+  @GetMapping("/orders/{id}")
+  Object find(@PathVariable Long id, @TokenToUser User me) {
+    Order o = repo.findById(id).get();
+    if (!me.getId().equals(o.getOwnerId())) { return Result.fail("not yours"); }
+    return o;
+  }
+}
+"""
+    files = {
+        "Security.java": "package app;\nclass Nothing { }\n",
+        "TokenToUser.java": "package app;\npublic @interface TokenToUser { }\n",
+        "LoginResolver.java": RESOLVER.format(body=body),
+        "C.java": text,
+    }
+    row = spring(run, files)
+    assert (row.auth_status, row.ownership) == (expected, own), row.reasons

@@ -52,6 +52,10 @@ class Project:
     _subclasses: dict[int, list[ir.Class]] = field(default_factory=lambda: defaultdict(list))
 
     _targets: dict[tuple[str, str], list[ir.Module]] = field(default_factory=dict)
+    _symbols: dict[tuple[str, str], Symbol | None] = field(default_factory=dict)
+    _constants: dict[tuple[str, str], tuple[ir.Module, ir.Expr] | None] = field(
+        default_factory=dict
+    )
 
     def __post_init__(self) -> None:
         for module in self.modules.values():
@@ -73,8 +77,15 @@ class Project:
 
     # Names
 
-    def resolve(self, module: ir.Module, name: str, depth: int = 0) -> Symbol | None:
+    def resolve(self, module: ir.Module, name: str) -> Symbol | None:
         """The project symbol a simple name refers to in this file."""
+        # Files that re-export each other make the search expensive, and names repeat a lot.
+        key = (module.path, name)
+        if key not in self._symbols:
+            self._symbols[key] = self._resolve(module, name, 0)
+        return self._symbols[key]
+
+    def _resolve(self, module: ir.Module, name: str, depth: int) -> Symbol | None:
         if name in module.classes:
             return module.classes[name]
         if name in module.functions:
@@ -88,7 +99,7 @@ class Project:
             return self._java_implicit(module, name)
         for source in module.star_imports:
             for target in self.modules_for(module, source):
-                symbol = self.resolve(target, name, depth + 1)
+                symbol = self._resolve(target, name, depth + 1)
                 if symbol is not None:
                     return symbol
         return None
@@ -118,10 +129,10 @@ class Project:
             return targets[0] if targets else None
         for target in targets:
             if found.name == "default":
-                return self.resolve(target, local, depth + 1) or next(
+                return self._resolve(target, local, depth + 1) or next(
                     iter(target.classes.values()), None
                 )
-            symbol = self.resolve(target, found.name, depth + 1)
+            symbol = self._resolve(target, found.name, depth + 1)
             if symbol is not None:
                 return symbol
         if self.language == "python":
@@ -331,7 +342,12 @@ class Project:
 
     def variable(self, module: ir.Module, name: str) -> tuple[ir.Module, ir.Expr] | None:
         """The module-level constant a name refers to, and the file that defines it."""
-        return None if self.language == "java" else self._variable(module, name, 0)
+        if self.language == "java":
+            return None
+        key = (module.path, name)
+        if key not in self._constants:
+            self._constants[key] = self._variable(module, name, 0)
+        return self._constants[key]
 
     def _variable(
         self, module: ir.Module, name: str, depth: int

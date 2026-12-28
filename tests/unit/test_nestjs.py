@@ -736,3 +736,59 @@ def test_guards_from_a_package_of_the_repository(run: Analyze, marks: str, expec
     row = shared(run, marks)
     assert (row.auth_status, row.roles) == (expected, ""), row.reasons
     assert row.ownership is Own.NOT_FOUND, row.reasons
+
+
+def test_a_global_guard_in_module_options_held_by_a_constant(run: Analyze) -> None:
+    files = {
+        "src/app.module.ts": """
+const options: ModuleMetadata = {
+  providers: [{ provide: APP_GUARD, useClass: JwtGuard }],
+};
+@Module(options)
+export class AppModule {}
+export class JwtGuard extends AuthGuard('jwt') {}
+""",
+        "src/orders.controller.ts": """
+@Controller('orders')
+export class OrdersController {
+  constructor(private orders: OrderRepository) {}
+  @Get(':id') find(@Param('id') id: string) { return this.orders.findById(id); }
+}
+""",
+    }
+    row = run(files, "ts_nestjs", "OrdersController.find", "GET", "/orders/:id")
+    assert row.auth_status is Auth.AUTHENTICATED, row.reasons
+
+
+@pytest.mark.parametrize(
+    ("read", "expected"),
+    [
+        ("req.params.id", Own.FOUND),
+        ("req.params['id']", Own.FOUND),
+        # The guard may look at another parameter, so this route may be left unchecked.
+        ("req.params[this.pick(ctx)]", Own.UNKNOWN),
+        ("req?.[this.place(ctx)]?.[this.pick(ctx)]", Own.UNKNOWN),
+    ],
+)
+def test_a_guard_that_picks_the_id_at_run_time(run: Analyze, read: str, expected: Own) -> None:
+    files = {
+        "src/orders.controller.ts": f"""
+export class OwnerGuard implements CanActivate {{
+  constructor(private orders: OrderRepository) {{}}
+  async canActivate(ctx: ExecutionContext) {{
+    const req = ctx.switchToHttp().getRequest();
+    const order = await this.orders.findById({read});
+    if (order.ownerId !== req.user.id) {{ throw new ForbiddenException(); }}
+    return true;
+  }}
+}}
+@UseGuards(AuthGuard('jwt'), OwnerGuard)
+@Controller('orders')
+export class OrdersController {{
+  constructor(private orders: OrderRepository) {{}}
+  @Get(':id') find(@Param('id') id: string) {{ return this.orders.findById(id); }}
+}}
+""",
+    }
+    row = run(files, "ts_nestjs", "OrdersController.find", "GET", "/orders/:id")
+    assert row.ownership is expected, row.reasons

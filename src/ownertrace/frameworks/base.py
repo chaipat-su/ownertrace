@@ -74,6 +74,10 @@ def add_path_ids(row: Row, known: list[IdParam], template: str) -> None:
 
 
 def set_ownership(row: Row, tracer: Tracer) -> None:
+    if row.auth_status is AuthStatus.AUTHENTICATED and tracer.decisions:
+        name, place = tracer.decisions[0]
+        row.review(f"{name}() in the handler may let only some users in ({at(place)})")
+        row.auth_evidence.append(place)
     outcome = tracer.outcome(row.id_params)
     row.ownership = outcome.status
     row.ownership_evidence = outcome.evidence
