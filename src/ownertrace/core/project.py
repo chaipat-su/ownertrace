@@ -291,10 +291,9 @@ class Project:
                 if found is not None and self.language == "java" and found.name:
                     owner = self._imported(module, ir.Import(found.source, None), expr.id, 0)
                     return self._member(owner, expr.id, depth)
-                if found is not None and found.name:
-                    for target in self.modules_for(module, found.source):
-                        if found.name in target.variables:
-                            return self.strings(target, target.variables[found.name], depth + 1)
+                place = self.variable(module, expr.id)
+                if place is not None:
+                    return self.strings(place[0], place[1], depth + 1)
             case ir.Attr():
                 name = expr.name
                 target_expr = expr.obj
@@ -319,13 +318,24 @@ class Project:
 
     def variable(self, module: ir.Module, name: str) -> tuple[ir.Module, ir.Expr] | None:
         """The module-level constant a name refers to, and the file that defines it."""
+        return None if self.language == "java" else self._variable(module, name, 0)
+
+    def _variable(
+        self, module: ir.Module, name: str, depth: int
+    ) -> tuple[ir.Module, ir.Expr] | None:
         if name in module.variables:
             return module, module.variables[name]
+        if depth > 5:
+            return None
         found = module.imports.get(name)
-        if found is not None and found.name and self.language != "java":
-            for target in self.modules_for(module, found.source):
-                if found.name in target.variables:
-                    return target, target.variables[found.name]
+        places = [(found.source, found.name)] if found is not None and found.name else []
+        # export * from "./roles", as in an index.ts
+        places += [(source, name) for source in module.star_imports] if found is None else []
+        for source, wanted in places:
+            for target in self.modules_for(module, source):
+                place = self._variable(target, wanted, depth + 1) if target is not module else None
+                if place is not None:
+                    return place
         return None
 
     def _member(self, owner: Symbol | None, name: str, depth: int) -> list[str] | None:

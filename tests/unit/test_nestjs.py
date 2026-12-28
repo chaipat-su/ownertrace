@@ -356,3 +356,192 @@ def test_a_header_lookup_in_a_guard_is_not_credited_to_the_path_id(run: Analyze)
     body = "return this.prisma.order.findFirst({ where: { id } });"
     row = workspace(run, guard, body, "@UseGuards(AuthGuard('jwt'), PermissionGuard)")
     assert row.ownership is Own.NOT_FOUND, row.ownership_evidence
+
+
+FACTORY = {
+    "src/marks/index.ts": "export * from './open';\nexport * from './need';\n",
+    "src/marks/open.ts": """
+export const OPEN_KEY = 'open:public';
+export const Open = (open = true) => SetMetadata(OPEN_KEY, open);
+""",
+    "src/marks/need.ts": """
+export const NEED_KEY = 'needs';
+export const Need = (name: string) => {
+  const { data } = Schema.safeParse({ name });
+  return SetMetadata(NEED_KEY, data.name);
+};
+""",
+    "src/guards.ts": """
+import { NEED_KEY, OPEN_KEY } from './marks';
+export class LoginGuard implements CanActivate {
+  constructor(private readonly reflector: Reflector, private readonly tokens: Tokens) {}
+  async canActivate(context: ExecutionContext) {
+    const request = context.switchToHttp().getRequest();
+    if (this.reflector.getAllAndOverride(OPEN_KEY, [context.getHandler()])) { return true; }
+    if (!request.headers.authorization) { throw new UnauthorizedException(); }
+    return true;
+  }
+}
+export class NeedGuard implements CanActivate {
+  constructor(private readonly reflector: Reflector) {}
+  async canActivate(context: ExecutionContext) {
+    const needed = this.reflector.getAllAndOverride(NEED_KEY, [context.getHandler()]);
+    if (!needed) { return true; }
+    const request = context.switchToHttp().getRequest();
+    if (!request.user.permissions.has(needed)) { throw new ForbiddenException(); }
+    return true;
+  }
+}
+""",
+    "src/app.module.ts": """
+import { APP_GUARD, Reflector } from '@nestjs/core';
+import { LoginGuard, NeedGuard } from './guards';
+@Module({ providers: [
+  { provide: APP_GUARD, useFactory: (t: Tokens) => { return new LoginGuard(new Reflector(), t); } },
+  { provide: APP_GUARD, useFactory: () => new NeedGuard(new Reflector()) },
+] })
+export class AppModule {}
+""",
+}
+FACTORY_CONTROLLER = """
+import {{ Controller, Get }} from '@nestjs/common';
+import {{ Need, Open }} from './marks';
+@Controller('items')
+export class ItemsController {{
+  {mark}
+  @Get()
+  list() {{ return []; }}
+}}
+"""
+
+
+def built(run: Analyze, mark: str, **changes: str) -> Row:
+    files = {**FACTORY, "src/items.controller.ts": FACTORY_CONTROLLER.format(mark=mark)}
+    for old, new in changes.items():
+        files["src/guards.ts"] = files["src/guards.ts"].replace(old, new)
+    return run(files, "ts_nestjs", "ItemsController.list", "GET", "/items")
+
+
+@pytest.mark.parametrize(
+    ("mark", "expected", "roles"),
+    [
+        ("", Auth.AUTHENTICATED, ""),
+        ("@Open()", Auth.PUBLIC, ""),
+        ("@Need('item:read')", Auth.ROLE_BASED, "item:read"),
+    ],
+)
+def test_guards_from_a_factory_and_keys_behind_an_index_file(
+    run: Analyze, mark: str, expected: Auth, roles: str
+) -> None:
+    row = built(run, mark)
+    assert (row.auth_status, row.roles) == (expected, roles), row.reasons
+    # The role passes through Schema.safeParse(), which could change it.
+    assert any("may change the role" in r for r in row.reasons) == bool(roles)
+
+
+def test_a_metadata_key_that_cannot_be_read_is_unknown(run: Analyze) -> None:
+    row = built(run, "@Need('item:read')", NEED_KEY="keys.missing")
+    assert row.auth_status is Auth.UNKNOWN
+    assert any("metadata key" in r for r in row.reasons)
+
+
+KINDS = """
+import { Tier } from '@generated/client';
+export const Needs = (...names: string[]) => SetMetadata('names', names);
+class Named implements CanActivate {
+  constructor(private readonly reflector: Reflector) {}
+  canActivate(context: ExecutionContext) {
+    const names = this.reflector.get('names', context.getHandler());
+    if (!names) { return true; }
+    if (!names.includes(context.switchToHttp().getRequest().user.role)) {
+      throw new ForbiddenException();
+    }
+    return true;
+  }
+}
+export class RoleGuard extends Named {}
+export class FeatureFlagGuard extends Named {}
+export class ApiKeyGuard extends Named {}
+"""
+
+
+@pytest.mark.parametrize(
+    ("guard", "expected", "roles"),
+    [
+        # An enum outside the tree is shown as written, because its value is not known.
+        ("RoleGuard", Auth.ROLE_BASED, "Tier.Gold"),
+        # These two name a feature and a kind of key, not a role.
+        ("FeatureFlagGuard", Auth.NO_CHECK_FOUND, ""),
+        ("ApiKeyGuard", Auth.AUTHENTICATED, ""),
+    ],
+)
+def test_metadata_of_other_guards_is_not_a_role(
+    run: Analyze, guard: str, expected: Auth, roles: str
+) -> None:
+    files = {
+        "src/kinds.ts": KINDS,
+        "src/items.controller.ts": f"""
+import {{ Controller, Get, UseGuards }} from '@nestjs/common';
+import {{ Tier }} from '@generated/client';
+import {{ Needs, {guard} }} from './kinds';
+@Controller('items')
+export class ItemsController {{
+  @Needs(Tier.Gold) @UseGuards({guard})
+  @Get()
+  list() {{ return []; }}
+}}
+""",
+    }
+    row = run(files, "ts_nestjs", "ItemsController.list", "GET", "/items")
+    assert (row.auth_status, row.roles) == (expected, roles), row.reasons
+
+
+def test_a_role_that_is_computed_is_unknown(run: Analyze) -> None:
+    row = built(run, "@Need(pick('item:read').name)")
+    assert row.auth_status is Auth.UNKNOWN, row.roles
+
+
+@pytest.mark.parametrize(
+    ("lookup", "expected"),
+    [
+        # The guard hands on the user only, so it cannot protect the object in the path.
+        ("cached(request.user.id)", Own.NOT_FOUND),
+        ("cached(request)", Own.NOT_FOUND),
+        # A library, or code that reads the parameters, may compare the ID with the user.
+        ("allowed(request)", Own.UNKNOWN),
+        ("cached(request.user.id, request.params.id)", Own.UNKNOWN),
+    ],
+)
+def test_a_guard_that_never_sees_the_path_cannot_hide_a_missing_check(
+    run: Analyze, lookup: str, expected: Own
+) -> None:
+    files = {
+        "src/role.guard.ts": f"""
+import {{ allowed }} from '@company/access';
+import {{ cached }} from './cache';
+export class RoleGuard implements CanActivate {{
+  async canActivate(context: ExecutionContext) {{
+    const request = context.switchToHttp().getRequest();
+    const role = await {lookup};
+    if (role !== 'admin') {{ throw new ForbiddenException(); }}
+    return true;
+  }}
+}}
+""",
+        "src/cache.ts": "export function cached(...keys) { return store.lookup(...keys); }\n",
+        "src/orders.service.ts": SERVICE,
+        "src/orders.controller.ts": """
+import { Controller, Get, Param, UseGuards } from '@nestjs/common';
+import { OrdersService } from './orders.service';
+import { RoleGuard } from './role.guard';
+@Controller('orders')
+export class OrdersController {
+  constructor(private readonly orders: OrdersService) {}
+  @UseGuards(RoleGuard)
+  @Get(':id')
+  find(@Param('id') id: string) { return this.orders.byId(id); }
+}
+""",
+    }
+    row = run(files, "ts_nestjs", "OrdersController.find", "GET", "/api/orders/:id")
+    assert row.ownership is expected, row.reasons

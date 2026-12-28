@@ -68,6 +68,9 @@ PUBLIC, UNKNOWN = Atom(Kind.PUBLIC), Atom(Kind.UNKNOWN)
         # The unknown part cannot change these two.
         (AnyOf((PUBLIC, UNKNOWN)), AuthStatus.PUBLIC),
         (All((Atom(Kind.DENY), UNKNOWN)), AuthStatus.DENIED),
+        # A plain user is refused whatever the unknown part says.
+        (All((ROLE, UNKNOWN)), AuthStatus.ROLE_BASED),
+        (AnyOf((ROLE, UNKNOWN)), AuthStatus.UNKNOWN),
         (Negation(ROLE), AuthStatus.PUBLIC),
         (All((USER, Negation(Atom(Kind.ANONYMOUS)))), AuthStatus.AUTHENTICATED),
     ],
@@ -84,8 +87,10 @@ def test_roles_keep_and_or_or_apart() -> None:
 
 def test_id_names() -> None:
     assert all(is_path_id(n) for n in ("id", "orderId", "user_id", "slug", "username", "uuid"))
-    assert not any(is_path_id(n) for n in ("lang", "version", "clientId", "csrf_token"))
+    assert not any(is_path_id(n) for n in ("lang", "version", "csrf_token"))
     assert is_value_id("accountNumber") and is_value_id("order_id")
+    # A session in the path is an object that a user can own.
+    assert is_path_id("sessionId") and not is_path_id("requestId")
     assert not any(is_value_id(n) for n in ("name", "paid", "valid", "email", "sessionId"))
     assert path_variables("/a/{id:[0-9]+}/:slug/{p:path}") == ["id", "p", "slug"]
 
@@ -179,6 +184,23 @@ def test_html_escapes_everything() -> None:
     assert not any(k.startswith("on") or k in ("src", "href") for _, keys in tags for k in keys)
     assert "\x1b" not in page and "\u202e" not in page
     assert "default-src 'none'" in page and "http://" not in page and "https://" not in page
+
+
+def test_html_starts_with_the_rows_to_review() -> None:
+    def row(path: str, framework: str, auth: AuthStatus, owned: OwnershipStatus) -> Row:
+        made = Row("GET", path, "h", "f", 1, framework, auth)
+        made.ownership = owned
+        return made
+
+    rows = [
+        row("/other", "gin", AuthStatus.UNKNOWN, OwnershipStatus.NOT_APPLICABLE),
+        row("/found", "spring", AuthStatus.AUTHENTICATED, OwnershipStatus.FOUND),
+        row("/admin", "spring", AuthStatus.ROLE_BASED, OwnershipStatus.NOT_FOUND),
+        row("/first", "spring", AuthStatus.AUTHENTICATED, OwnershipStatus.NOT_FOUND),
+    ]
+    page = html_report.render(Result(rows, 1, [], [], []))
+    order = sorted(("/other", "/found", "/admin", "/first"), key=page.index)
+    assert order == ["/first", "/admin", "/found", "/other"]
 
 
 @pytest.mark.parametrize("start", ["=", "+", "-", "@", "\t=", "\r=", " =", "\n@", "＝"])

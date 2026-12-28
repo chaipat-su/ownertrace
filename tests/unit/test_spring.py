@@ -395,3 +395,27 @@ def test_access_annotations_of_other_libraries_are_unknown(run: Analyze) -> None
     row = spring(run, {"C.java": text})
     assert row.auth_status is Auth.UNKNOWN
     assert any("@RequiresPermissions" in r for r in row.reasons)
+
+
+def test_overloads_are_told_apart_by_the_declared_return_type(run: Analyze) -> None:
+    files = {
+        "C.java": controller("service.remove(id); return null;"),
+        "Dto.java": "package app;\nclass OrderDto { private Long id; }\n",
+        "Mapping.java": """
+package app;
+interface Mapping {
+  static OrderDto map(final Order order) { return new OrderDto(order.getId()); }
+  static Order map(final OrderDto dto) { return new Order(dto.getId()); }
+}
+""",
+        "OrderService.java": """
+package app;
+@Service
+class OrderService {
+  private final OrderRepository repo;
+  OrderDto byId(Long id) { return repo.findById(id).map(Mapping::map).orElseThrow(); }
+  void remove(Long id) { repo.delete(Mapping.map(byId(id))); }
+}
+""",
+    }
+    assert spring(run, files).ownership is Own.NOT_FOUND

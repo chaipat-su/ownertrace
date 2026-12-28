@@ -22,6 +22,9 @@ class Skipped:
     reason: str
 
 
+SUPPORTED = frozenset({"spring", "fastapi", "nestjs"})
+
+
 class AuthStatus(StrEnum):
     PUBLIC = "PUBLIC"
     AUTHENTICATED = "AUTHENTICATED"

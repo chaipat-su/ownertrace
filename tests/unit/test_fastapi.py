@@ -308,8 +308,8 @@ class OrderService:
     [
         ("", Auth.ROLE_BASED, "* OR order:read"),
         ('exclude_routes=["/other"]', Auth.ROLE_BASED, "* OR order:read"),
-        # The exception list covers this path, so the login may not apply.
-        ('exclude_routes=["/orders/{{order_id}}"]', Auth.UNKNOWN, ""),
+        # The exception list covers this path. The permission is still required.
+        ('exclude_routes=["/orders/{{order_id}}"]', Auth.ROLE_BASED, "* OR order:read"),
     ],
 )
 def test_router_subclass_and_permission_objects(
@@ -320,8 +320,8 @@ def test_router_subclass_and_permission_objects(
     files["app/orders.py"] = files["app/orders.py"].replace("}}", "}")
     row = service(run, files, "read", "/orders/{order_id}")
     assert row.auth_status is auth, row.reasons
-    if auth is not Auth.UNKNOWN:
-        assert row.roles == roles
+    assert row.roles == roles
+    assert any("exception" in r for r in row.reasons) == ("order_id" in exclude)
     # The condition that limits rows to the department comes from a dependency.
     assert row.ownership is Own.FOUND, row.reasons
 
@@ -370,3 +370,81 @@ def test_refusing_to_act_on_oneself_is_not_an_ownership_check(run: Analyze) -> N
         return failure("you cannot delete yourself")
     return session.delete(Item, item_id)"""
     assert fastapi(run, ", user: CurrentUser", body).ownership is Own.NOT_FOUND
+
+
+MIDDLEWARE_APP = {
+    "app/main.py": """
+from fastapi import FastAPI
+from starlette.middleware.authentication import AuthenticationMiddleware
+from app.api import top
+def create():
+    app = FastAPI()
+    app.add_middleware(AuthenticationMiddleware, backend=Backend())
+    app.include_router(router=top)
+    return app
+""",
+    "app/api.py": """
+from fastapi import APIRouter
+from app.items import router
+top = APIRouter()
+top.include_router(router=router)
+""",
+    "app/auth.py": """
+from typing import Annotated
+from fastapi import Depends, Request
+from fastapi.security import HTTPBearer
+from app import errors
+
+def verify(request: Request, token: Annotated[str, Depends(HTTPBearer())]) -> str:
+    if isinstance(request.user, Anonymous):
+        raise errors.TokenError
+    return token
+
+NeedsLogin = Depends(verify)
+type Token = Annotated[str, NeedsLogin]
+
+def both(request: Request, _token: Token) -> None:
+    if not request.user.is_admin or not request.user.is_staff:
+        raise errors.AuthorizationError
+
+NeedsBoth = Depends(both)
+""",
+    "app/errors.py": "class TokenError(Exception): ...\nclass AuthorizationError(Exception): ...\n",
+    "app/items.py": """
+from fastapi import APIRouter
+from app.auth import NeedsBoth, NeedsLogin, Token
+router = APIRouter()
+@router.get("/plain")
+def plain(): return 1
+@router.get("/alias")
+def alias(token: Token): return 1
+@router.get("/both", dependencies=[NeedsBoth])
+def both_needed(): return 1
+""",
+}
+
+
+@pytest.mark.parametrize(
+    ("handler", "expected", "roles"),
+    [
+        # The middleware may refuse, and its rules are not in the source tree.
+        ("plain", Auth.UNKNOWN, ""),
+        ("alias", Auth.AUTHENTICATED, ""),
+        # "not admin or not staff" refuses, so both are needed.
+        ("both_needed", Auth.ROLE_BASED, "is_admin AND is_staff"),
+    ],
+)
+def test_type_aliases_and_errors_raised_as_classes(
+    run: Analyze, handler: str, expected: Auth, roles: str
+) -> None:
+    row = service(run, MIDDLEWARE_APP, handler, "/x")
+    assert (row.auth_status, row.roles) == (expected, roles), row.reasons
+
+
+def test_a_router_included_by_keyword_reaches_the_application(run: Analyze) -> None:
+    files = {**MIDDLEWARE_APP}
+    lines = files["app/main.py"].splitlines()
+    files["app/main.py"] = "\n".join(x for x in lines if "add_middleware" not in x)
+    assert service(run, files, "plain", "/plain").auth_status is Auth.NO_CHECK_FOUND
+    files["app/main.py"] = files["app/main.py"].replace("    app.include_router(router=top)\n", "")
+    assert service(run, files, "plain", "/plain").auth_status is Auth.UNKNOWN

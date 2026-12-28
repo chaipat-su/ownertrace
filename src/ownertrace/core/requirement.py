@@ -79,8 +79,12 @@ def status(requirement: Requirement | None) -> AuthStatus:
     if plain:
         return AuthStatus.AUTHENTICATED
     privileged = _evaluate(requirement, lambda kind: _PRIVILEGED.get(kind))
-    if plain is None or privileged is None:
+    if plain is None:
         return AuthStatus.UNKNOWN
+    if privileged is None:
+        # A plain user is refused whatever the unread part says. The reason stays in the row.
+        known = any(a.kind is Kind.ROLE for a in atoms(requirement))
+        return AuthStatus.ROLE_BASED if known else AuthStatus.UNKNOWN
     return AuthStatus.ROLE_BASED if privileged else AuthStatus.DENIED
 
 

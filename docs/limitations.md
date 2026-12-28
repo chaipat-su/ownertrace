@@ -1,5 +1,34 @@
 # Limitations
 
+## Routes
+
+- ownertrace analyzes the routes that Noir found. A route that Noir misses is not in the report.
+- If Noir gives no handler for a route, for example because it comes from an OpenAPI file, the
+  row is `UNKNOWN`.
+- Other technologies in the Noir file are listed but not analyzed.
+
+## Access
+
+- Rules added at run time, in a gateway, in a database or by a library outside the source tree
+  are not seen. If there is a sign of one, the row is `UNKNOWN`.
+- An authentication middleware in FastAPI makes routes without a dependency `UNKNOWN`.
+- FastAPI routers that are registered by scanning a package at run time are `UNKNOWN`.
+- Spring AOP aspects are not analyzed.
+- Roles that are computed are shown as an expression in angle brackets, such as `<allowed>`.
+- An enum outside the source tree is shown as written, such as `EnumRoleType.admin`.
+
+## Ownership
+
+- `FOUND` is a signal. A filter on a department or a relation also counts.
+- The analysis does not follow each path through a function separately, so a check on one branch
+  can count for another.
+- Data access is recognized by names such as `findById`, `update` or `delete`, and by SQL in the
+  source. Queries in MyBatis XML and in aiosql files are `UNKNOWN`.
+- An ID that never seems to reach a data access is `UNKNOWN`, because its use may be hidden.
+- ID parameters are recognized by name. An unusual name is missed.
+- A NestJS guard that hands the whole request to code that reads path parameters makes ownership
+  `UNKNOWN` for the routes behind it.
+
 ## Skipped paths
 
 | Reason | Meaning |
@@ -19,8 +48,8 @@ packages.
 On Windows, a path is checked before it is opened. Another process that changes the tree during
 a scan could redirect a read. On Linux and macOS this is prevented.
 
-The memory limit is enforced on Linux. macOS may not enforce it and Windows has no equivalent, so
-there only the time limit stops a hostile file. Scan untrusted code on Linux or in a container.
+The memory limit is checked every 20 ms on Linux and macOS. The macOS part has not been confirmed on
+a real Mac yet. Windows has only the time limit. Scan untrusted code on Linux or in a container.
 
 ## Java syntax
 

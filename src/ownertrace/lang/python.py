@@ -194,6 +194,9 @@ class _Python(Lowering):
         match node.type:
             case "expression_statement":
                 return tuple(s for c in named(node) for s in self._expression(c))
+            case "type_alias_statement":  # type CurrentUser = Annotated[User, Depends(f)]
+                alias = self.expr(field("left"))
+                return (ir.Assign(alias, self.expr(field("right")), at),)
             case "return_statement":
                 value = next(iter(named(node)), None)
                 return (ir.Return(self.expr(value) if value else None, at),)

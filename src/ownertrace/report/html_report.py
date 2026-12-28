@@ -12,7 +12,7 @@ import hashlib
 from html import escape
 
 from ownertrace import __version__
-from ownertrace.core.model import AuthStatus, Evidence, OwnershipStatus, Result, Row
+from ownertrace.core.model import SUPPORTED, AuthStatus, Evidence, OwnershipStatus, Result, Row
 
 _STYLE = """
 :root{color-scheme:light dark;--line:#8884;--mute:#777;--bad:#b3261e;--warn:#8a5a00;--ok:#1b6e3c}
@@ -55,7 +55,7 @@ _OWNERSHIP = {
 
 def render(result: Result) -> str:
     policy = f"default-src 'none'; style-src '{_hash(_STYLE)}'; script-src '{_hash(_SCRIPT)}'"
-    rows = "\n".join(_row(r) for r in result.rows)
+    rows = "\n".join(_row(r) for r in sorted(result.rows, key=_priority))
     head = "".join(
         f"<th>{h}</th>"
         for h in (
@@ -98,6 +98,17 @@ path is covered.</p>
 </body>
 </html>
 """
+
+
+def _priority(row: Row) -> tuple[int, int]:
+    """Rows that ordinary users can reach without a visible ownership check come first."""
+    ownership = [OwnershipStatus.NOT_FOUND, OwnershipStatus.UNKNOWN, OwnershipStatus.FOUND]
+    if row.framework not in SUPPORTED:
+        return len(ownership) + 1, 0
+    first = ownership.index(row.ownership) if row.ownership in ownership else len(ownership)
+    access = [AuthStatus.NO_CHECK_FOUND, AuthStatus.AUTHENTICATED, AuthStatus.PUBLIC]
+    access += [AuthStatus.UNKNOWN, AuthStatus.ROLE_BASED, AuthStatus.DENIED]
+    return first, access.index(row.auth_status)
 
 
 def _row(row: Row) -> str:

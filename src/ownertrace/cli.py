@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ownertrace import __version__
 from ownertrace.analyze import analyze
-from ownertrace.core.model import AuthStatus, OwnershipStatus, Result
+from ownertrace.core.model import SUPPORTED, AuthStatus, OwnershipStatus, Result
 from ownertrace.core.project import LANGUAGES, load
 from ownertrace.io.reader import Limits, SourceTree
 from ownertrace.lang.parser import SourceParser
@@ -104,7 +104,7 @@ def _scan(tree: SourceTree, args: argparse.Namespace) -> int:
 
 
 def _summary(result: Result) -> None:
-    supported = [r for r in result.rows if r.framework in _SUPPORTED]
+    supported = [r for r in result.rows if r.framework in SUPPORTED]
     print(f"Endpoints: {len(result.rows)}, analyzed: {len(supported)}")
     access = Counter(r.auth_status for r in supported)
     print("Access:    " + ", ".join(f"{s.value} {access[s]}" for s in AuthStatus if access[s]))
@@ -127,9 +127,6 @@ def _summary(result: Result) -> None:
         print(f"Files not read or only partly parsed: {unread}")
     for note in result.notes:
         print(f"Note: {_printable(note)}")
-
-
-_SUPPORTED = {"spring", "fastapi", "nestjs"}
 
 
 def _check(tree: SourceTree, args: argparse.Namespace) -> int:

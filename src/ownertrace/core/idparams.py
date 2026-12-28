@@ -24,8 +24,15 @@ _NOT_OBJECTS = re.compile(
 )
 
 
+# In a path, /sessions/{sessionId} and /devices/{deviceId} do name an object.
+_NOT_PATH_OBJECTS = re.compile(
+    r"(?i)^(request|correlation|trace|span|transaction_trace|idempotency|csrf|locale|lang)"
+    r"_?-?(id|token)$"
+)
+
+
 def is_path_id(name: str) -> bool:
-    if _NOT_OBJECTS.match(name):
+    if _NOT_PATH_OBJECTS.match(name):
         return False
     return bool(_STRICT.search(name) or _WIDE.search(name))
 

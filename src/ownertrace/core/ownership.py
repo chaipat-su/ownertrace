@@ -336,8 +336,11 @@ class Tracer:
             self._stack.pop()
             returned = self._returned.pop()
         result = join(returned)
-        if result.cls is None:
-            result = replace(result, cls=self.project.type_class(func.module, func.returns))
+        declared = self.project.type_class(func.module, func.returns)
+        if declared is not None and (
+            result.cls is None or declared not in self.project.ancestry(result.cls)
+        ):
+            result = replace(result, cls=declared)
         if reusable:
             self._memo[key] = result
         return result
@@ -353,6 +356,8 @@ class Tracer:
         names = [p for p in params if p.name not in ("self", "cls")]
         for param, value in zip(names, args, strict=False):
             bound[param.name] = value
+        if names and len(args) > len(names):  # f(...keys), f(*keys), f(String... keys)
+            bound[names[-1].name] = join(args[len(names) - 1 :])
         for param in names:
             if param.name in kwargs:
                 bound[param.name] = kwargs[param.name]
@@ -1166,7 +1171,7 @@ def _benign_name(name: str) -> bool:
     return bool(
         re.match(
             r"(?i)(log|debug|info|warn|error|trace|print|format|put|append|to_?|build|ok|status|"
-            r"body|of|from|map|parse|value|str|int|json|pop$|(full)?match$|sub$|split$|strip$|lower$|upper$|model_\w+$|parse_obj$|(has|get|set|del|is|call)(attr|instance|able)$|omit$|"
+            r"body|of|from|map|parse|value|str|int|json|pop$|(full)?match$|sub$|split$|strip$|lower$|upper$|model_\w+$|parse_obj$|reduce$|(has|get|set|del|is|call)(attr|instance|able)$|omit$|"
             r"pick$|clone(deep)?$|structuredClone|plainToInstance|instanceToPlain|plainToClass)",
             name,
         )

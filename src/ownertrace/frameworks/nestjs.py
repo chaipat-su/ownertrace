@@ -8,7 +8,7 @@ user. A guard whose effect stays unclear makes the status UNKNOWN.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ownertrace.core.idparams import is_path_id, is_value_id, path_variables
 from ownertrace.core.model import AuthStatus, Evidence, IdParam, OwnershipStatus, Route, Row
@@ -22,12 +22,13 @@ from ownertrace.core.ownership import (
 )
 from ownertrace.core.paths import Match, match
 from ownertrace.core.project import Project
-from ownertrace.core.requirement import All, Atom, Kind, Requirement, roles
+from ownertrace.core.requirement import All, Atom, Kind, Requirement, atoms, roles
 from ownertrace.frameworks.base import (
     add_path_ids,
     at,
     body_value,
     denial,
+    denied_roles,
     evidence,
     find_handler,
     new_row,
@@ -43,6 +44,8 @@ _READS = {"get", "getAll", "getAllAndOverride", "getAllAndMerge"}
 _NOT_AUTH = re.compile(
     r"(?i)throttl|rate|csrf|captcha|recaptcha|feature|cache|maintenance|validation"
 )
+_ACCESS_NAME = re.compile(r"(?i)auth|role|permission|policy|jwt|login|user|access")
+_API_KEY = re.compile(r"(?i)api_?key")
 _LOGIN = re.compile(r"(?i)user|jwt|token|session|authorization|passport|cookie|api_?key")
 _AUTH_DECORATOR = re.compile(
     r"(?i)^(?!api)(auth(?!or)|.*(guard|roles?$|permission|polic(y|ies)|protected|secured|public$))"
@@ -70,6 +73,8 @@ class _Metadata:
     evidence: Evidence
     # The value is not a constant that this tool can read.
     unread: bool = False
+    # The strings given to the decorator pass through a function before they are stored.
+    through: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +96,9 @@ class NestJS:
         self.project = project
         # Guards of the current route that decide on something other than the user.
         self._other_guards: dict[str, Evidence] = {}
+        self._through: Evidence | None = None
+        self._unresolved: set[str] = set()
+        self._path_readers: dict[ir.Func, bool] = {}
         self._global: list[tuple[ir.Expr, ir.Module, Evidence]] = []
         self._middleware: list[_Applied] = []
         self._read_modules()
@@ -113,6 +121,7 @@ class NestJS:
 
         items: list[Requirement] = self._middleware_rules(row, route, func)
         self._other_guards.clear()
+        self._through = None
         for expr, module, place in self._guards(func):
             made = self._guard(expr, module, place, func, tracer, request)
             if made is not None:
@@ -128,6 +137,8 @@ class NestJS:
                 )
         elif row.auth_status is AuthStatus.AUTHENTICATED:
             self._explain_inline(row, func)
+        if self._through is not None:
+            row.review(f"a function may change the role before it is stored ({at(self._through)})")
 
         returned = tracer.call(func, Value(cls=func.owner), args)
         tracer.finish(returned)
@@ -168,7 +179,8 @@ class NestJS:
             entry = dict((k, v) for k, v in item.items if k)
             if ir.simple_name(entry.get("provide")) != "APP_GUARD":
                 continue
-            target = entry.get("useClass") or entry.get("useExisting") or entry.get("useFactory")
+            target = entry.get("useClass") or entry.get("useExisting")
+            target = target or _built(entry.get("useFactory"))
             if target is not None:
                 self._global.append((target, module, evidence(module, item.line)))
 
@@ -346,7 +358,7 @@ class NestJS:
             if (
                 _AUTH_DECORATOR.search(mark.name)
                 and self.project.resolve(module, mark.name) is None
-                and self._variable(mark.name, module) is None
+                and self.project.variable(module, mark.name) is None
                 and not source.startswith("@nestjs/")
                 and mark.name not in ("UseGuards", "SetMetadata")
             ):
@@ -378,7 +390,7 @@ class NestJS:
             source, calls = maker.module, list(ir.walk(maker.body or ()))
             env = _arguments(maker, settled)
         else:
-            variable = self._variable(mark.name, module)
+            variable = self.project.variable(module, mark.name)
             if variable is not None:
                 source, value = variable
                 calls = list(ir.walk(value))
@@ -389,6 +401,12 @@ class NestJS:
             if name == "SetMetadata" and expr.args:
                 key = self._key(expr.args[0], source)
                 values = tuple(_substitute(a, env) for a in expr.args[1:])
+                if self._value(values, source, place).unread and settled:
+                    # SetMetadata(KEY, schema.parse({ name }).name) keeps the given strings.
+                    given = [a for a in settled if self.project.strings(module, a)]
+                    reached = [e for v in values for e in ir.walk(v)]
+                    if len(given) == len(settled) and all(g in reached for g in given):
+                        return (key, replace(self._value(settled, source, place), through=True))
                 if settled and not isinstance(maker, ir.Func):
                     values = settled  # const Roles = (...roles) => SetMetadata("roles", roles)
                 return (key, self._value(values, source, place)) if key else None
@@ -401,13 +419,24 @@ class NestJS:
 
     def _value(self, args: tuple[ir.Expr, ...], module: ir.Module, place: Evidence) -> _Metadata:
         constants = [a for a in args if isinstance(a, ir.Lit) and not isinstance(a.value, str)]
-        texts = [self.project.strings(module, a) for a in args if a not in constants]
+        texts = [self._names(a, module) for a in args if a not in constants]
         return _Metadata(
             tuple(t for found in texts for t in found or []),
             any(a.value is True for a in constants),
             place,
             any(found is None for found in texts),
         )
+
+    def _names(self, expr: ir.Expr, module: ir.Module) -> list[str] | None:
+        """Constant strings. A member of an enum outside the tree is shown as it is written."""
+        found = self.project.strings(module, expr)
+        if found is not None:
+            return found
+        if isinstance(expr, ir.Other) and "array" in expr.kind:
+            parts = [self._names(c, module) for c in expr.children]
+            return None if None in parts else [t for p in parts for t in p or ()]
+        text = ir.text(expr) if isinstance(expr, ir.Attr) else ""
+        return [text] if re.fullmatch(r"[A-Z]\w*\.\w+", text) else None
 
     def _decorator_key(self, call: ir.Call, module: ir.Module) -> str | None:
         """Reflector.createDecorator({ key: "roles" })"""
@@ -419,27 +448,16 @@ class NestJS:
 
     def _key(self, expr: ir.Expr, module: ir.Module) -> str:
         found = self.project.strings(module, expr)
-        variable = self._variable(expr.id, module) if isinstance(expr, ir.Name) else None
+        variable = self.project.variable(module, expr.id) if isinstance(expr, ir.Name) else None
         if variable is not None and isinstance(variable[1], ir.Call):
             if ir.simple_name(variable[1].func) == "createDecorator":
                 key = self._decorator_key(variable[1], variable[0])
                 found = [key] if key else None
-        return found[0] if found else ir.simple_name(expr) or ""
-
-    def _variable(self, name: str, module: ir.Module) -> tuple[ir.Module, ir.Expr] | None:
-        if name in module.variables:
-            return module, module.variables[name]
-        found = module.imports.get(name)
-        if found is None or not found.name:
-            return None
-        for target in self.project.modules_for(module, found.source):
-            if found.name in target.variables:
-                return target, target.variables[found.name]
-            for star in target.star_imports:
-                for inner in self.project.modules_for(target, star):
-                    if found.name in inner.variables:
-                        return inner, inner.variables[found.name]
-        return None
+        if found:
+            return found[0]
+        name = ir.simple_name(expr) or ""
+        self._unresolved.add(name)
+        return name
 
     def _guard(
         self,
@@ -469,6 +487,8 @@ class NestJS:
                 f"the guard {name or 'here'} is not in the source tree ({at(place)})",
                 place,
             )
+        if _NOT_AUTH.search(name) and not _ACCESS_NAME.search(name):
+            return None  # FeatureFlagGuard: its metadata names features, not roles.
         parent = self._passport_base(symbol)
         if parent is not None and self._optional_login(symbol):
             return None
@@ -560,34 +580,48 @@ class NestJS:
                 )
             elif found is not None and found.values:
                 restricts = True
-                if ".every(" in "\n".join(method.module.lines[method.line - 1 : method.end_line]):
+                if found.through:
+                    self._through = found.evidence
+                if _API_KEY.search(cls.name):
+                    # The kind of API key a client needs is not a role of the user.
+                    items.append(Atom(Kind.AUTHENTICATED, "", found.evidence))
+                elif ".every(" in "\n".join(method.module.lines[method.line - 1 : method.end_line]):
                     items.append(
                         All(tuple(Atom(Kind.ROLE, v, found.evidence) for v in found.values))
                     )
                 else:
                     items.append(roles(list(found.values), found.evidence))
+            elif key in self._unresolved:
+                why = f"the metadata key {key} of {cls.name} cannot be read ({at(own)})"
+                items.append(Atom(Kind.UNKNOWN, why, own))
+                restricts = True
             elif not _PUBLIC_KEY.search(key):
                 restricts = True  # A role guard lets a route without roles through.
         # Guards such as OwnerGuard compare the object with the user.
+        if not self._reads_path(cls, method, request):
+            request = self._request([], [])
         value = tracer.call(method, Value(cls=cls), {p.name: request for p in method.params[:1]})
         tracer.enforce(c for c in value.checks if c.owner is not False)
         owned = any(c.evidence.file for c in value.checks) or bool(tracer.found)
         if owned:
             items.append(Atom(Kind.OWNER, "", own))
         rejects = _rejects(method, self.project) or any(
-            _rejects(m, self.project) for m in cls.methods if m is not method
+            _rejects(m, self.project) for m in self._methods(cls) if m is not method
         )
         inline = [
-            n
+            needed
             for test, _, _ in denial(body, self.project, method.module)
-            if test
-            for n in role_names(test, self.project, method.module, ())
-            if not n.startswith("<")
+            if (needed := denied_roles(test, self.project, method.module, own)) is not None
+            and not any(a.text.startswith("<") for a in atoms(needed))
         ]
         if inline:
-            items.append(roles(inline, own))
+            items += inline
             restricts = True
-        source = "\n".join(cls.module.lines[cls.line - 1 : cls.end_line])
+        source = "\n".join(
+            line
+            for c in self.project.ancestry(cls)
+            for line in c.module.lines[c.line - 1 : c.end_line]
+        )
         if parent is None and not restricts and not owned:
             if rejects and _LOGIN.search(source):
                 items.append(Atom(Kind.AUTHENTICATED, "", own))
@@ -601,9 +635,40 @@ class NestJS:
             return None
         return self._with_guard(items, place)
 
+    def _reads_path(self, cls: ir.Class, method: ir.Func, request: Value) -> bool:
+        """False if neither the guard nor what it calls can look at a path parameter."""
+        if method in self._path_readers:
+            return self._path_readers[method]
+        visited = {id(method): method}
+        scout = Tracer(self.project, _is_user, lambda f, _: visited.update({id(f): f}))
+        scout.call(method, Value(cls=cls), {p.name: request for p in method.params[:1]})
+        found = bool(scout.cut) or any(self._may_read_path(f) for f in visited.values())
+        self._path_readers[method] = found
+        return found
+
+    def _may_read_path(self, func: ir.Func) -> bool:
+        source = "\n".join(func.module.lines[func.line - 1 : func.end_line])
+        if re.search(r"(?i)params?\b|\burl\b|originalUrl|\.path\b", source):
+            return True
+        # The whole request handed to a library, which may read anything from it.
+        for expr in ir.walk(func.body or ()):
+            if not isinstance(expr, ir.Call):
+                continue
+            root = expr.func
+            while isinstance(root, ir.Attr):
+                root = root.obj
+            name = ir.simple_name(root) or ""
+            library = name in func.module.imports and not self.project.resolve(func.module, name)
+            if library and re.search(r"(?i)\b(req(uest)?|ctx|context)\b(?!\.)", ir.text(expr)):
+                return True
+        return False
+
+    def _methods(self, cls: ir.Class) -> list[ir.Func]:
+        return [m for owner in self.project.ancestry(cls) for m in owner.methods]
+
     def _reads_identity(self, cls: ir.Class) -> bool:
         """False for a guard on, for example, the HTTP method: it says nothing about users."""
-        for method in cls.methods:
+        for method in self._methods(cls):
             for expr in ir.walk(method.body or ()):
                 name = ir.simple_name(expr) or ""
                 if isinstance(expr, ir.Attr | ir.Name) and _LOGIN.search(name):
@@ -626,7 +691,7 @@ class NestJS:
     def _keys(self, cls: ir.Class) -> list[str]:
         """Metadata keys that a guard reads through the Reflector."""
         keys = []
-        for method in cls.methods:
+        for method in self._methods(cls):
             for expr in ir.walk(method.body or ()):
                 if (
                     isinstance(expr, ir.Call)
@@ -742,7 +807,7 @@ class NestJS:
     def _server_context(self, mark: ir.Annotation, module: ir.Module) -> bool:
         """A decorator that returns a request property which the client cannot send."""
         maker = self.project.resolve(module, mark.name)
-        variable = self._variable(mark.name, module)
+        variable = self.project.variable(module, mark.name)
         body = maker.body or () if isinstance(maker, ir.Func) else ()
         found = list(ir.walk(variable[1]) if variable is not None else ir.walk(body))
         if not any(ir.simple_name(e) == "createParamDecorator" for e in found):
@@ -761,7 +826,7 @@ class NestJS:
             found = list(ir.walk(maker.body or ()))
             if any(ir.simple_name(e) == "createParamDecorator" for e in found):
                 return any(_is_user(e, maker.module) for e in found)
-        variable = self._variable(mark.name, module)
+        variable = self.project.variable(module, mark.name)
         if variable is not None and ir.simple_name(variable[1]) == "createParamDecorator":
             return any(_is_user(e, variable[0]) for e in ir.walk(variable[1]))
         return is_current_user(mark.name) or mark.name in (
@@ -812,6 +877,16 @@ def _substitute(expr: ir.Expr, env: dict[str, ir.Expr], depth: int = 0) -> ir.Ex
             children = tuple(_substitute(c, env, depth + 1) for c in expr.children)
             return ir.Other("array" if "spread" in expr.kind else expr.kind, children, expr.line)
     return expr
+
+
+def _built(factory: ir.Expr | None) -> ir.Expr | None:
+    """The one class that useFactory: () => new RolesGuard(...) creates, else the factory."""
+    if not isinstance(factory, ir.Lambda):
+        return factory
+    made = [s.value for s in ir.walk_statements(factory.body) if isinstance(s, ir.Return)]
+    if len(made) == 1 and isinstance(made[0], ir.Call) and made[0].is_new:
+        return made[0].func
+    return factory
 
 
 def _rejects(func: ir.Func, project: Project) -> bool:

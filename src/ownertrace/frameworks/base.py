@@ -9,7 +9,7 @@ from ownertrace.core.idparams import is_path_id, is_value_id, path_variables
 from ownertrace.core.model import AuthStatus, Evidence, IdParam, Route, Row
 from ownertrace.core.ownership import NOTHING, Tracer, Value, compound
 from ownertrace.core.project import Project
-from ownertrace.core.requirement import Kind, Requirement, atoms, render_roles, status
+from ownertrace.core.requirement import All, Kind, Requirement, atoms, render_roles, roles, status
 from ownertrace.lang import ir
 
 
@@ -55,7 +55,7 @@ def set_auth(row: Row, requirement: Requirement | None) -> None:
         return
     evidence = [a.evidence for a in atoms(requirement) if a.evidence]
     row.auth_evidence = list(dict.fromkeys(evidence))
-    if row.auth_status is AuthStatus.UNKNOWN:
+    if row.auth_status in (AuthStatus.UNKNOWN, AuthStatus.ROLE_BASED):
         for atom in atoms(requirement):
             if atom.kind is Kind.UNKNOWN:
                 row.review(atom.text)
@@ -119,7 +119,10 @@ _DENIED = re.compile(
     r"(?i)unauthori[sz]ed|unauthenticated|not_?authenticated|invalid_?(token|credential)"
     r"|^(auth|authentication|login|token|credentials?)_?(exception|error|required)$"
 )
-_REFUSED = re.compile(r"(?i)forbidden|permission|access_?denied|not_?allowed|privilege")
+_REFUSED = re.compile(
+    r"(?i)forbidden|permission|access_?denied|not_?allowed|privilege"
+    r"|^authori[sz]ation_?(exception|error)$"
+)
 _COMPARISONS = {"==", "!=", "in", "not in", "<=", ">=", "<", ">"}
 _ROLE_TEST = re.compile(
     r"(?i)^(user_?)?(roles?|permissions?|scopes?|authorit(y|ies)|groups?)$"
@@ -187,6 +190,8 @@ def _early_returns(stmt: ir.If) -> list[ir.Expr]:
 
 
 def _denial_code(expr: ir.Expr) -> int | None:
+    if isinstance(expr, ir.Attr):  # raise errors.TokenError
+        expr = ir.Call(expr, (), expr.line)
     if not isinstance(expr, ir.Call):
         return None
     name = ir.simple_name(expr.func) or ""
@@ -237,6 +242,33 @@ def role_names(
 
     visit(test)
     return list(dict.fromkeys(names))
+
+
+def denied_roles(
+    test: ir.Expr | None,
+    project: Project,
+    module: ir.Module,
+    place: Evidence,
+    constants: tuple[str, ...] = (),
+) -> Requirement | None:
+    """What a user needs to avoid a refusal: "not admin or not staff" refuses without both."""
+    if test is None:
+        return None
+    parts = [test]
+    while any(isinstance(p, ir.Binary) and p.op in ("or", "||") for p in parts):
+        parts = [
+            side
+            for p in parts
+            for side in (
+                (p.left, p.right) if isinstance(p, ir.Binary) and p.op in ("or", "||") else (p,)
+            )
+        ]
+    named = [n for p in parts if (n := role_names(p, project, module, constants))]
+    found = list(dict.fromkeys(tuple(n) for n in named))
+    if not found:
+        return None
+    needed = tuple(roles(list(n), place) for n in found)
+    return needed[0] if len(needed) == 1 else All(needed)
 
 
 def _tests_role(expr: ir.Expr) -> bool:

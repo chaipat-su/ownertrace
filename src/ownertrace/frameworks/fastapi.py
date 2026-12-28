@@ -24,12 +24,13 @@ from ownertrace.core.ownership import (
 )
 from ownertrace.core.paths import Match, match
 from ownertrace.core.project import Project
-from ownertrace.core.requirement import All, Atom, Kind, Requirement, render_roles, roles, status
+from ownertrace.core.requirement import All, Atom, Kind, Requirement, render_roles, status
 from ownertrace.frameworks.base import (
     add_path_ids,
     at,
     body_value,
     denial,
+    denied_roles,
     evidence,
     find_handler,
     new_row,
@@ -266,8 +267,9 @@ class FastAPI:
     def _read_call(
         self, call: ir.Call, func: ir.Attr, module: ir.Module, scope: ir.Func | None
     ) -> None:
-        if func.name == "include_router" and call.args:
-            child = self._routers.get(self._router_key(call.args[0], module, scope) or ("", ""))
+        included = call.args[0] if call.args else dict(call.kwargs).get("router")
+        if func.name == "include_router" and included is not None:
+            child = self._routers.get(self._router_key(included, module, scope) or ("", ""))
             parent = self._router_key(func.obj, module, scope) or (module.path, ir.text(func.obj))
             if child is not None:
                 child.parents.append((parent, self._listed(call, module)))
@@ -431,11 +433,13 @@ class FastAPI:
     def dependency_of(self, param: ir.Param, module: ir.Module) -> _Dependency | None:
         found = self._depends(param.default, module, param.type)
         found = found or self._maker(param.default, module, param.type)
+        found = found or self._named(param.default, module, param.type)
         if found is not None:
             return found
         for mark in param.annotations:
             found = self._depends(mark.expr, module, param.type)
             found = found or self._maker(mark.expr, module, param.type)
+            found = found or self._named(mark.expr, module, param.type)
             if found is not None:
                 return found
         # CurrentUser = Annotated[User, Depends(get_current_user)]
@@ -455,9 +459,21 @@ class FastAPI:
             return None
         for item in ir.walk(value):
             found = self._depends(item, owner, ir.text(value))
+            if found is None and isinstance(item, ir.Name):
+                found = self._named(item, owner, ir.text(value))
             if found is not None:
                 return found
         return None
+
+    def _named(
+        self, expr: ir.Expr | None, module: ir.Module, kind: str | None
+    ) -> _Dependency | None:
+        """A module-level variable that holds a Depends(...)."""
+        place = self._variable(expr, module) if isinstance(expr, ir.Name | ir.Attr) else None
+        if place is None:
+            return None
+        owner = self.project.modules[place[0]]
+        return self._depends(owner.variables[place[1]], owner, kind)
 
     def _parameter_dependencies(self, func: ir.Func) -> list[_Dependency]:
         found = [self.dependency_of(p, func.module) for p in func.params]
@@ -667,9 +683,9 @@ class FastAPI:
         )
         for test, line, code in denial(func.body or (), self.project, func.module):
             where = evidence(func.module, line)
-            names = role_names(test, self.project, func.module, target.constants) if test else []
-            if names:
-                items.append(roles(names, where))
+            needed = denied_roles(test, self.project, func.module, where, target.constants)
+            if needed is not None:
+                items.append(needed)
             elif credentials and (code == 401 or not items):
                 items.append(Atom(Kind.AUTHENTICATED, "", where))
         # The place where the route asks for the dependency comes first.
