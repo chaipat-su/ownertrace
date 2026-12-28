@@ -16,6 +16,7 @@ from ownertrace.core.model import AuthStatus, Evidence, IdParam, OwnershipStatus
 from ownertrace.core.ownership import (
     CURRENT_USER,
     NOTHING,
+    ROLE,
     USER,
     Tracer,
     Value,
@@ -287,7 +288,9 @@ class FastAPI:
     def _rejects(self, func: ir.Func) -> bool:
         lines = func.module.lines[func.line - 1 : func.end_line]
         return any(
-            re.search(r"\b40[13]\b|HTTP_40[13]|(?i:unauthorized|forbidden)", x) for x in lines
+            re.search(r"\b40[13]\b|HTTP_40[13]|(?i:unauthorized|forbidden)", x)
+            and not re.search(r"(?i)origin|csrf|rate.?limit|too.?many", x)
+            for x in lines
         )
 
     def _variable(self, expr: ir.Expr, module: ir.Module) -> tuple[str, str] | None:
@@ -682,6 +685,8 @@ class FastAPI:
             bool(items or below) and self._has_scheme(func, ()) or bool(_CREDENTIALS.search(source))
         )
         for test, line, code in denial(func.body or (), self.project, func.module):
+            if test is not None and _is_setting(test):
+                continue  # if not ENABLE_TOKENS: raise HTTPException(403)
             where = evidence(func.module, line)
             needed = denied_roles(test, self.project, func.module, where, target.constants)
             if needed is not None:
@@ -801,7 +806,7 @@ class _Binder:
             }
             unlinked, cut = list(self.tracer.unlinked), set(self.tracer.cut)
             value = self.tracer.call(target.func, Value(cls=target.cls), args)
-            if not any(v.all_labels() - {USER} for v in args.values()):
+            if not any(v.all_labels() - {USER, ROLE} for v in args.values()):
                 # Without a request ID, its comparisons are about the login, not an object.
                 self.tracer.unlinked, self.tracer.cut = unlinked, cut
             if target.func.name == "__init__" and target.cls is not None:
@@ -813,6 +818,12 @@ class _Binder:
         if param not in self.ids:
             self.ids.append(param)
         return Value(frozenset({param.label}))
+
+
+def _is_setting(test: ir.Expr) -> bool:
+    """A test of configuration only, which is the same for every caller."""
+    names = [e for e in ir.walk(test) if isinstance(e, ir.Name)]
+    return bool(names) and all(n.id.isupper() or n.id in ("settings", "config") for n in names)
 
 
 def _typed(value: Value, cls: ir.Class | None) -> Value:

@@ -37,6 +37,7 @@ class Ambiguous:
     """Several project methods could be the target."""
 
     name: str
+    options: tuple[ir.Func, ...] = ()
 
 
 @dataclass(slots=True)
@@ -49,6 +50,8 @@ class Project:
     _classes: dict[str, list[ir.Class]] = field(default_factory=lambda: defaultdict(list))
     _stems: dict[str, list[ir.Module]] = field(default_factory=lambda: defaultdict(list))
     _subclasses: dict[int, list[ir.Class]] = field(default_factory=lambda: defaultdict(list))
+
+    _targets: dict[tuple[str, str], list[ir.Module]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         for module in self.modules.values():
@@ -140,6 +143,12 @@ class Project:
 
     def modules_for(self, module: ir.Module, source: str) -> list[ir.Module]:
         """Files an import path can mean, best match first."""
+        key = (module.path, source)
+        if key not in self._targets:
+            self._targets[key] = self._modules_for(module, source)
+        return self._targets[key]
+
+    def _modules_for(self, module: ir.Module, source: str) -> list[ir.Module]:
         if self.language == "python":
             dots = len(source) - len(source.lstrip("."))
             parts = [p for p in source.lstrip(".").split(".") if p]
@@ -240,7 +249,7 @@ class Project:
         for owner in self.ancestry(cls):
             matching = self._overloads(owner, name, count)
             if len(matching) > 1:
-                return Ambiguous(f"{owner.name}.{name}")
+                return Ambiguous(f"{owner.name}.{name}", tuple(matching))
             if matching:
                 declared = matching[0]
                 if declared.body is not None and cls.kind != "interface":
@@ -252,7 +261,7 @@ class Project:
             m for sub in self.subclasses(cls) for m in self._overloads(sub, name, count) if m.body
         ]
         if len(found) > 1:
-            return Ambiguous(f"{cls.name}.{name}")
+            return Ambiguous(f"{cls.name}.{name}", tuple(found))
         return found[0] if found else declared
 
     def _overloads(self, cls: ir.Class, name: str, count: int) -> list[ir.Func]:

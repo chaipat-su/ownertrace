@@ -201,7 +201,7 @@ class Spring:
                 return Atom(
                     Kind.UNKNOWN, "a security library is used, but its rules were not found", found
                 )
-        others = [c for c in self.filters.chains]
+        others = [c for c in self.filters.chains if not self._separate(c.module.path, file)]
         if others:
             place_ = others[0].evidence
             return Atom(
@@ -210,6 +210,22 @@ class Spring:
                 place_,
             )
         return None
+
+    def _separate(self, chain: str, file: str) -> bool:
+        """Two applications of one repository, neither of which is built from the other."""
+        applications = {
+            _source_root(c.module.path)
+            for c in self.project.classes()
+            if any(a.name in _APPLICATIONS for a in c.annotations)
+        }
+        theirs, ours = _source_root(chain), _source_root(file)
+        build = self._build_for(file)
+        if not {theirs, ours} <= applications or build is None:
+            return False
+        if build[0].rpartition("/")[0] != ours.rstrip("/"):
+            return False  # Only the build file of the whole repository was found.
+        name = theirs.rstrip("/").rpartition("/")[2]
+        return bool(name) and not re.search(rf"\b{re.escape(name)}\b", build[1])
 
     def _closest(self, chains: list[Chain], file: str) -> list[Chain]:
         """With several applications in one module, prefer the package of the handler."""
@@ -452,6 +468,9 @@ class Spring:
             hit = next(
                 (n for n in names if re.search(rf"\b{re.escape(n)}\b", f"{text} {types}")), None
             )
+            source = "\n".join(aspect.module.lines[aspect.line - 1 : aspect.end_line])
+            if not re.search(r"\bthrow\b", source) and not _AUTH_WORDS.search(source):
+                continue  # logging or timing
             if hit and not hit.endswith("Mapping") and not hit.endswith("Controller"):
                 place = evidence(aspect.module, advice.line)
                 row.review(f"@{hit} runs {aspect.name}.{advice.name} ({place.file}:{place.line})")

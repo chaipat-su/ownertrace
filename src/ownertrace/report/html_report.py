@@ -1,4 +1,4 @@
-"""One HTML file that works offline.
+"""One HTML file that works offline, on a phone as well as on a wide screen.
 
 All values are escaped here and the page has no data in scripts. The policy allows only the
 one inline script and style, by hash, so markup that slipped through could still not run or
@@ -9,69 +9,153 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from collections.abc import Callable
 from html import escape
 
-from ownertrace import __version__
 from ownertrace.core.model import SUPPORTED, AuthStatus, Evidence, OwnershipStatus, Result, Row
 
+# Returns the lines around a line of a source file as (number, text), or nothing.
+Snippet = Callable[[str, int], list[tuple[int, str]]]
+
 _STYLE = """
-:root{color-scheme:light dark;--line:#8884;--mute:#777;--bad:#b3261e;--warn:#8a5a00;--ok:#1b6e3c}
-@media (prefers-color-scheme:dark){:root{--mute:#aaa;--bad:#ff8a80;--warn:#ffc36b;--ok:#7bd89b}}
-body{font:14px/1.45 system-ui,sans-serif;margin:24px}
-h1{font-size:20px;margin:0 0 4px}p{margin:4px 0;color:var(--mute);max-width:80ch}
-.bar{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}
-input,select{font:inherit;padding:4px 8px}input{min-width:260px}
-.wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;min-width:1150px;table-layout:fixed}
-th,td{text-align:left;vertical-align:top;overflow-wrap:anywhere}
-th,td{padding:6px 8px;border-bottom:1px solid var(--line)}
-th{position:sticky;top:0;background:Canvas}
-code{font:12px/1.4 ui-monospace,monospace;overflow-wrap:anywhere}
-th:nth-child(1),th:nth-child(2){width:18%}th:nth-child(3),th:nth-child(6){width:128px}
-th:nth-child(4),th:nth-child(5){width:12%}summary{cursor:pointer;color:var(--mute)}
-.b{color:var(--bad);font-weight:600}.w{color:var(--warn);font-weight:600}.o{color:var(--ok);font-weight:600}
-ul{margin:0;padding-left:16px}li{margin:0 0 2px}.mute{color:var(--mute)}
+:root{color-scheme:light dark;--bg:#f4f5f7;--card:#fff;--ink:#16181d;--mute:#505762;--line:#cfd4dc;
+--code:#f0f2f5;--hit:#ffe08a;--red:#b42318;--amber:#8a4b00;--green:#17663a;--gray:#4a5160;--on:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#111318;--card:#1c1f26;--ink:#f1f3f7;--mute:#b4bbc8;
+--line:#3a404c;--code:#0f1116;--hit:#5c4700;--red:#ff9d94;--amber:#ffc56e;--green:#7fdca2;
+--gray:#c3c9d5;--on:#111318}}
+*{box-sizing:border-box}
+body{font:16px/1.5 system-ui,sans-serif;margin:0 auto;padding:16px;max-width:980px;
+background:var(--bg);color:var(--ink)}
+h1{font-size:24px;margin:8px 0}h2{font-size:19px;margin:28px 0 2px}p{margin:4px 0 12px}
+.mute{color:var(--mute)}
+nav{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:16px 0}
+nav a{display:block;padding:10px 12px;border-radius:8px;
+border:1px solid var(--line);border-left:6px solid var(--gray);
+background:var(--card);color:inherit;text-decoration:none}
+nav b{display:block;font-size:24px;line-height:1.2}
+nav .red{border-left-color:var(--red)}nav .amber{border-left-color:var(--amber)}
+nav .green{border-left-color:var(--green)}
+input{font:inherit;width:100%;padding:10px 12px;border:1px solid var(--mute);border-radius:8px;
+background:var(--card);color:inherit}
+article{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;
+margin:12px 0}
+h3{font:600 17px/1.4 ui-monospace,monospace;margin:0 0 8px;overflow-wrap:anywhere}
+.tag{display:inline-block;font:700 14px/1.3 system-ui,sans-serif;padding:3px 9px;border-radius:6px;
+color:var(--on);background:var(--gray);margin:0 6px 6px 0}
+.tag.red{background:var(--red)}.tag.amber{background:var(--amber)}.tag.green{background:var(--green)}
+dl{margin:4px 0 10px;display:grid;grid-template-columns:auto 1fr;gap:2px 12px}
+dt{color:var(--mute)}dd{margin:0;overflow-wrap:anywhere}
+ul{margin:4px 0 10px;padding-left:20px}
+summary{cursor:pointer;font-weight:600;padding:6px 0}
+figure{margin:10px 0 0}figcaption{font-size:15px;margin-bottom:4px;overflow-wrap:anywhere}
+pre{margin:0;padding:8px 0;background:var(--code);border:1px solid var(--line);border-radius:6px;
+overflow-x:auto;font:14px/1.5 ui-monospace,monospace}
+pre span{display:block;padding:0 10px;min-width:max-content}
+pre .hit{background:var(--hit);font-weight:600}
+code{font:14px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}
+@media (max-width:600px){pre{font-size:13px}
+pre span{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}}
 """
 
 _SCRIPT = """
 (function(){
-var q=document.getElementById('q'),a=document.getElementById('a'),o=document.getElementById('o');
-var rows=[].slice.call(document.querySelectorAll('tbody tr')),n=document.getElementById('n');
-function run(){var t=q.value.toLowerCase(),c=0;rows.forEach(function(r){
-var ok=(!a.value||r.dataset.a===a.value)&&(!o.value||r.dataset.o===o.value)&&
-(!t||r.textContent.toLowerCase().indexOf(t)>=0);r.hidden=!ok;if(ok)c++;});n.textContent=c;}
-[q,a,o].forEach(function(e){e.addEventListener('input',run);});
+var q=document.getElementById('q'),n=document.getElementById('n');
+var cards=[].slice.call(document.querySelectorAll('article'));
+var groups=[].slice.call(document.querySelectorAll('section[data-g]'));
+q.addEventListener('input',function(){var t=q.value.toLowerCase(),c=0;
+cards.forEach(function(r){var ok=!t||r.textContent.toLowerCase().indexOf(t)>=0;
+r.hidden=!ok;if(ok)c++;});
+groups.forEach(function(g){g.hidden=!g.querySelector('article:not([hidden])');
+var d=g.querySelector('details.group');if(d&&t)d.open=true;});
+n.textContent=c;});
+document.querySelectorAll('nav a').forEach(function(a){a.addEventListener('click',function(){
+var g=document.getElementById(a.hash.slice(1)),d=g&&g.querySelector('details.group');
+if(d)d.open=true;});});
 })();
 """
 
-_AUTH = {
-    AuthStatus.PUBLIC: "w",
-    AuthStatus.NO_CHECK_FOUND: "b",
-    AuthStatus.UNKNOWN: "w",
+_ACCESS = {
+    AuthStatus.PUBLIC: ("Open to everyone", "amber"),
+    AuthStatus.AUTHENTICATED: ("Any logged-in user", "gray"),
+    AuthStatus.ROLE_BASED: ("Needs a role", "gray"),
+    AuthStatus.DENIED: ("Always refused", "gray"),
+    AuthStatus.NO_CHECK_FOUND: ("No access check found", "red"),
+    AuthStatus.UNKNOWN: ("Access unclear", "amber"),
 }
 _OWNERSHIP = {
-    OwnershipStatus.FOUND: "o",
-    OwnershipStatus.NOT_FOUND: "b",
-    OwnershipStatus.UNKNOWN: "w",
+    OwnershipStatus.FOUND: ("Ownership check found", "green"),
+    OwnershipStatus.NOT_FOUND: ("No ownership check found", "red"),
+    OwnershipStatus.UNKNOWN: ("Ownership unclear", "amber"),
 }
+# What the code of an ownership result shows.
+_SHOWS = {
+    "check": "Compared with the current user here",
+    "use": "The ID is used here, and no comparison with the user was found",
+    "unclear": "The analysis stopped here, read this part by hand",
+}
+# Key, title, explanation, colour, whether the group starts open.
+_GROUPS = (
+    (
+        "first",
+        "Review first",
+        "A user without a special role can send the ID, and no ownership check was found.",
+        "red",
+        True,
+    ),
+    (
+        "role",
+        "Role, but no ownership check",
+        "A role is needed. Check whether that role may touch every object.",
+        "red",
+        True,
+    ),
+    (
+        "partly",
+        "Main object checked, other IDs not",
+        "The object in the path is compared with the user. Other IDs of the request are not.",
+        "amber",
+        True,
+    ),
+    ("open", "No access check", "No login or role check was found.", "red", True),
+    (
+        "unclear",
+        "Read by hand",
+        "Part of the code could not be followed. Each entry says which part.",
+        "amber",
+        True,
+    ),
+    (
+        "found",
+        "Ownership check found",
+        "A comparison with the user exists. It can still be wrong or incomplete.",
+        "green",
+        False,
+    ),
+    ("none", "No object ID", "The request names no object that could be swapped.", "gray", False),
+    ("skipped", "Not analyzed", "The framework is not supported yet.", "gray", False),
+)
+_MAX_SNIPPETS = 4
 
 
-def render(result: Result) -> str:
+def render(result: Result, snippet: Snippet | None = None) -> str:
     policy = f"default-src 'none'; style-src '{_hash(_STYLE)}'; script-src '{_hash(_SCRIPT)}'"
-    rows = "\n".join(_row(r) for r in sorted(result.rows, key=_priority))
-    head = "".join(
-        f"<th>{h}</th>"
-        for h in (
-            "Endpoint",
-            "Handler",
-            "Access",
-            "Roles",
-            "Object IDs",
-            "Ownership check",
-            "Evidence and what to review",
+    grouped: dict[str, list[Row]] = {key: [] for key, *_ in _GROUPS}
+    for row in result.rows:
+        grouped[_group(row)].append(row)
+    links, sections = [], []
+    for key, title, about, colour, opened in _GROUPS:
+        rows = grouped[key]
+        if not rows:
+            continue
+        links.append(f'<a class="{colour}" href="#{key}"><b>{len(rows)}</b>{title}</a>')
+        cards = "\n".join(_card(r, snippet) for r in rows)
+        if not opened:
+            cards = f'<details class="group"><summary>Show {len(rows)}</summary>{cards}</details>'
+        sections.append(
+            f'<section id="{key}" data-g><h2>{title} ({len(rows)})</h2>'
+            f'<p class="mute">{about}</p>{cards}</section>'
         )
-    )
-    access = _options("Any access", [s.value for s in AuthStatus])
-    ownership = _options("Any ownership check", [s.value for s in OwnershipStatus])
+    body = "\n".join(sections)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -82,19 +166,13 @@ def render(result: Result) -> str:
 <style>{_STYLE}</style>
 </head>
 <body>
-<h1>Authorization matrix</h1>
-<p>ownertrace {escape(__version__)}. This is a list of places to review,
-not a list of vulnerabilities. FOUND means that evidence of a check exists, not that every
-path is covered.</p>
-<div class="bar">
-<input id="q" type="search" placeholder="Filter by path, handler or code" aria-label="Filter">
-<select id="a" aria-label="Access">{access}</select>
-<select id="o" aria-label="Ownership check">{ownership}</select>
-<span class="mute"><span id="n">{len(result.rows)}</span> of {len(result.rows)} endpoints</span>
-</div>
-<div class="wrap"><table><thead><tr>{head}</tr></thead><tbody>
-{rows}
-</tbody></table></div>
+<h1>Endpoints to review</h1>
+<p>Start at the top. This is a list of places to review, not a list of vulnerabilities.
+In the code, the highlighted line is the evidence.</p>
+<nav>{"".join(links)}</nav>
+<input id="q" type="search" placeholder="Search a path, handler, role or code" aria-label="Search">
+<p class="mute"><span id="n">{len(result.rows)}</span> of {len(result.rows)} endpoints shown</p>
+{body}
 {_coverage(result)}
 <script>{_SCRIPT}</script>
 </body>
@@ -102,40 +180,69 @@ path is covered.</p>
 """
 
 
-def _priority(row: Row) -> tuple[int, int]:
-    """Rows that ordinary users can reach without a visible ownership check come first."""
-    ownership = [OwnershipStatus.NOT_FOUND, OwnershipStatus.UNKNOWN, OwnershipStatus.FOUND]
+def _group(row: Row) -> str:
     if row.framework not in SUPPORTED:
-        return len(ownership) + 1, 0
-    first = ownership.index(row.ownership) if row.ownership in ownership else len(ownership)
-    access = [AuthStatus.NO_CHECK_FOUND, AuthStatus.AUTHENTICATED, AuthStatus.PUBLIC]
-    access += [AuthStatus.UNKNOWN, AuthStatus.ROLE_BASED, AuthStatus.DENIED]
-    return first, access.index(row.auth_status)
+        return "skipped"
+    restricted = row.auth_status in (AuthStatus.ROLE_BASED, AuthStatus.DENIED)
+    if row.ownership is OwnershipStatus.NOT_FOUND and row.auth_status is not AuthStatus.UNKNOWN:
+        if row.path_checked:
+            return "partly"
+        return "role" if restricted else "first"
+    if row.auth_status is AuthStatus.NO_CHECK_FOUND:
+        return "open"
+    if OwnershipStatus.UNKNOWN is row.ownership or row.auth_status is AuthStatus.UNKNOWN:
+        return "unclear"
+    return "found" if row.ownership is OwnershipStatus.FOUND else "none"
 
 
-def _row(row: Row) -> str:
-    ids = ", ".join(p.label for p in row.id_params)
+def _card(row: Row, snippet: Snippet | None) -> str:
+    if row.framework not in SUPPORTED:
+        return f"<article><h3>{_text(row.method)} {_text(row.path)}</h3></article>"
+    tags = [_ACCESS[row.auth_status]]
+    if row.ownership in _OWNERSHIP:
+        tags.append(_OWNERSHIP[row.ownership])
+    shown = "".join(f'<span class="tag {colour}">{label}</span>' for label, colour in tags)
+    ids = ", ".join(f"{p.name} ({p.source})" for p in row.id_params)
+    facts = [
+        ("Role", row.roles),
+        ("Object ID", ids),
+        ("Handler", row.handler),
+        ("File", f"{row.file}:{row.line}" if row.file else ""),
+    ]
+    listed = "".join(f"<dt>{k}</dt><dd>{_text(v)}</dd>" for k, v in facts if v)
     reasons = "".join(f"<li>{_text(r)}</li>" for r in row.reasons)
-    items = [f"<li>access: {_place(e)}</li>" for e in row.auth_evidence]
-    items += [f"<li>ownership: {_place(e)}</li>" for e in row.ownership_evidence]
-    evidence = (
-        f"<details><summary>Evidence ({len(items)})</summary><ul>{''.join(items)}</ul></details>"
-    )
-    where = f"{row.file}:{row.line}" if row.file else ""
+    reasons = f"<ul>{reasons}</ul>" if reasons else ""
+    code = [(_SHOWS.get(e.shows, "Related code"), e) for e in row.ownership_evidence]
+    code += [("Access rule", e) for e in row.auth_evidence]
+    # The most telling line is visible at once, the rest is one tap away.
+    first = _figure(*code[0], snippet) if code else ""
+    code = code[1:]
+    figures = "".join(_figure(label, e, snippet) for label, e in code[:_MAX_SNIPPETS])
+    if len(code) > _MAX_SNIPPETS:
+        figures += "<p class='mute'>Also: " + ", ".join(
+            f"<code>{_text(e.file)}:{e.line}</code>" for _, e in code[_MAX_SNIPPETS:]
+        )
+        figures += "</p>"
+    evidence = f"<details><summary>More evidence ({len(code)})</summary>{figures}</details>"
     return (
-        f'<tr data-a="{row.auth_status.value}" data-o="{row.ownership.value}">'
-        f"<td><b>{_text(row.method)}</b> <code>{_text(row.path)}</code></td>"
-        f'<td>{_text(row.handler)}<br><code class="mute">{_text(where)}</code></td>'
-        f'<td class="{_AUTH.get(row.auth_status, "")}">{row.auth_status.value}</td>'
-        f"<td>{_text(row.roles)}</td><td>{_text(ids)}</td>"
-        f'<td class="{_OWNERSHIP.get(row.ownership, "")}">{row.ownership.value}</td>'
-        f"<td><ul>{reasons}</ul>{evidence if items else ''}</td></tr>"
+        f"<article><h3>{_text(row.method)} {_text(row.path)}</h3>{shown}"
+        f"{reasons}<dl>{listed}</dl>{first}{evidence if code else ''}</article>"
     )
 
 
-def _place(evidence: Evidence) -> str:
+def _figure(label: str, evidence: Evidence, snippet: Snippet | None) -> str:
+    lines = snippet(evidence.file, evidence.line) if snippet else []
+    lines = lines or [(evidence.line, evidence.text)]
+    # Remove the indentation that all lines share.
+    margin = min((len(t) - len(t.lstrip()) for _, t in lines if t.strip()), default=0)
+    width, mark = len(str(lines[-1][0])), ' class="hit"'
+    code = "".join(
+        f"<span{mark if n == evidence.line else ''}>{n:>{width}}  {_text(text[margin:])}</span>"
+        for n, text in lines
+    )
     return (
-        f"<code>{_text(evidence.file)}:{evidence.line}</code> <code>{_text(evidence.text)}</code>"
+        f"<figure><figcaption><b>{label}</b><br>"
+        f"<code>{_text(evidence.file)}:{evidence.line}</code></figcaption><pre>{code}</pre></figure>"
     )
 
 
@@ -146,11 +253,7 @@ def _coverage(result: Result) -> str:
     items += [f"Not read: {s.path} ({s.reason})" for s in result.skipped]
     shown = "".join(f"<li>{_text(i)}</li>" for i in items[:500])
     more = f"<p>and {len(items) - 500} more in the JSON report</p>" if len(items) > 500 else ""
-    return f"<h2>Coverage</h2><ul>{shown}</ul>{more}"
-
-
-def _options(label: str, values: list[str]) -> str:
-    return f'<option value="">{label}</option>' + "".join(f"<option>{v}</option>" for v in values)
+    return f"<h2>What was read</h2><ul>{shown}</ul>{more}"
 
 
 def _text(value: str) -> str:

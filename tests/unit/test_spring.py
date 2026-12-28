@@ -5,7 +5,8 @@ from conftest import Analyze
 
 from ownertrace.core.model import AuthStatus as Auth
 from ownertrace.core.model import OwnershipStatus as Own
-from ownertrace.core.model import Row
+from ownertrace.core.model import Result, Row
+from ownertrace.report import html_report
 
 ROOT = "src/main/java/app/"
 CONFIG = """
@@ -340,7 +341,7 @@ def test_two_implementations_are_not_guessed(run: Analyze) -> None:
     files = {
         "OrderService.java": "package app; interface OrderService { Order get(Long id, User me); }",
         "A.java": "package app; class A implements OrderService { public Order get(Long id, User me) { return null; } }",
-        "B.java": "package app; class B implements OrderService { public Order get(Long id, User me) { return null; } }",
+        "B.java": "package app; class B implements OrderService { OrderRepository repo; public Order get(Long id, User me) { return repo.findByIdAndOwner(id, me); } }",
         "C.java": controller("return service.get(id, me);"),
     }
     row = spring(run, files)
@@ -419,3 +420,89 @@ class OrderService {
 """,
     }
     assert spring(run, files).ownership is Own.NOT_FOUND
+
+
+def test_overloads_without_a_check_need_no_choice(run: Analyze) -> None:
+    service = """
+package app;
+@Service
+class OrderService {{
+  private final OrderRepository repo;
+  Object get(Long id, User me) {{ Page<Order> page = repo.findPage(id); return view(page); }}
+  private Object view(Page<Order> page) {{ return page; }}
+  private Object view(Order order) {{ {body} }}
+}}
+"""
+    for body in ("return order;", "if (!order.belongsTo(null)) throw new Denied(); return order;"):
+        files = {
+            "C.java": controller("return service.get(id, me);"),
+            "OrderService.java": service.format(body=body),
+        }
+        assert spring(run, files).ownership is Own.NOT_FOUND
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ('model.addAttribute("id", id); return "order";', "no use in a data access"),
+        ("return client.byId(id);", "calls another service"),
+    ],
+)
+def test_ids_that_leave_the_application_are_unknown(run: Analyze, body: str, expected: str) -> None:
+    text = controller(body).replace("OrderService service;", "OrderClient client;")
+    client = (
+        "package app;\n@HttpExchange\n"
+        'interface OrderClient { @GetExchange("/orders/{id}") Order byId(@PathVariable Long id); }'
+    )
+    row = spring(run, {"C.java": text, "OrderClient.java": client})
+    assert row.ownership is Own.UNKNOWN and expected in " ".join(row.reasons), row.reasons
+
+
+@pytest.mark.parametrize(
+    ("build", "expected"),
+    [("<project/>", Auth.NO_CHECK_FOUND), ("<artifactId>web</artifactId>", Auth.UNKNOWN)],
+)
+def test_rules_of_another_application(
+    run: Analyze,
+    tmp_path,
+    build: str,
+    expected: Auth,  # type: ignore[no-untyped-def]
+) -> None:
+    main = "package app;\n@SpringBootApplication class Main {}"
+    files = {
+        f"web/{ROOT}SecurityConfig.java": SIGNED_IN,
+        f"web/{ROOT}Main.java": main,
+        f"catalog/{ROOT}Main.java": main,
+        f"catalog/{ROOT}C.java": controller("return null;"),
+    }
+    for name, text in {"web/pom.xml": "<project/>", "catalog/pom.xml": build}.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(text)
+    row = run(files, "java_spring", "OrderController.find", "GET", "/orders/{id}")
+    assert row.auth_status is expected, row.reasons
+
+
+def test_other_ids_of_a_request_whose_main_object_is_checked(run: Analyze) -> None:
+    text = """
+package app;
+@RestController
+class OrderController {
+  private final OrderRepository repo; private final ShopRepository shops;
+  @PutMapping("/orders/{id}")
+  Object find(@PathVariable Long id, @RequestBody Move move, @AuthenticationPrincipal User me) {
+    Order order = repo.findById(id).get();
+    if (!order.getOwner().getId().equals(me.getId())) { throw new AccessDeniedException("no"); }
+    order.setShop(shops.findById(move.getShopId()).get());
+    return repo.save(order);
+  }
+}
+"""
+    move = "package app;\nclass Move { private Long shopId; }\n"
+    row = spring(run, {"C.java": text, "Move.java": move}, method="PUT")
+    assert row.ownership is Own.NOT_FOUND and row.path_checked
+    assert [p.label for p in row.checked_params] == ["path:id"]
+    # The caption under each piece of code follows from what the code shows.
+    shown = {e.shows: e.text for e in row.ownership_evidence}
+    assert "shops.findById" in shown["use"] and "getOwner" in shown["check"]
+    page = html_report.render(Result([row], 1, [], [], []))
+    assert '<section id="partly"' in page and '<section id="first"' not in page

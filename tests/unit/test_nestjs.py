@@ -101,10 +101,10 @@ def nest(
     [
         ("", Auth.NO_CHECK_FOUND, ""),
         ("@UseGuards(AuthGuard('jwt'))", Auth.AUTHENTICATED, ""),
-        ("@UseGuards(AuthGuard(['jwt', 'anonymous']))", Auth.NO_CHECK_FOUND, ""),
+        ("@UseGuards(AuthGuard(['jwt', 'anonymous']))", Auth.PUBLIC, ""),
         ("@UseGuards(JwtAuthGuard)", Auth.AUTHENTICATED, ""),
         ("@Public() @UseGuards(JwtAuthGuard)", Auth.PUBLIC, ""),
-        ("@UseGuards(OptionalGuard)", Auth.NO_CHECK_FOUND, ""),
+        ("@UseGuards(OptionalGuard)", Auth.PUBLIC, ""),
         ("@UseGuards(TokenGuard)", Auth.AUTHENTICATED, ""),
         (
             "@Roles(Role.Admin, 'x') @UseGuards(JwtAuthGuard, RolesGuard)",
@@ -545,3 +545,58 @@ export class OrdersController {
     }
     row = run(files, "ts_nestjs", "OrdersController.find", "GET", "/api/orders/:id")
     assert row.ownership is expected, row.reasons
+
+
+STATE_GUARD = """
+import {{ CanActivate, ExecutionContext, Injectable, NotFoundException }} from '@nestjs/common';
+import {{ OrdersService }} from './orders.service';
+export class DocumentGuard implements CanActivate {{
+  constructor(private readonly orders: OrdersService) {{}}
+  async canActivate(context: ExecutionContext) {{
+    const request = context.switchToHttp().getRequest();
+    const user = request.user;
+    const order = await this.orders.byId(request.params.id);
+    {body}
+    return true;
+  }}
+}}
+export class PatAuthGuard implements CanActivate {{
+  constructor(private readonly tokens: TokenService) {{}}
+  async canActivate(context: ExecutionContext) {{
+    const token = context.switchToHttp().getRequest().headers.authorization?.split(' ')[1];
+    if (!token) {{ throw new BadRequestException('missing'); }}
+    return true;
+  }}
+}}
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "marks", "expected"),
+    [
+        (
+            "if (order.state === 'private') { if (!user || order.ownerId !== user.id)"
+            " { throw new NotFoundException(); } }",
+            "@UseGuards(DocumentGuard)",
+            Auth.UNKNOWN,
+        ),
+        (
+            "if (!user || order.ownerId !== user.id) { throw new NotFoundException(); }",
+            "@UseGuards(DocumentGuard)",
+            Auth.AUTHENTICATED,
+        ),
+        ("", "@UseGuards(PatAuthGuard)", Auth.AUTHENTICATED),
+    ],
+)
+def test_guards_that_depend_on_the_object(
+    run: Analyze, body: str, marks: str, expected: Auth
+) -> None:
+    files = {
+        "src/guards.ts": GUARDS,
+        "src/document.guard.ts": STATE_GUARD.format(body=body),
+        "src/orders.service.ts": SERVICE,
+        "src/orders.controller.ts": "import { DocumentGuard, PatAuthGuard } from './document.guard';\n"
+        + CONTROLLER.format(marks=marks, body="return this.orders.byId(id);"),
+    }
+    row = run(files, "ts_nestjs", "OrdersController.find", "GET", "/api/orders/:id")
+    assert row.auth_status is expected, row.reasons

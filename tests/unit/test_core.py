@@ -171,17 +171,21 @@ def result(text: str) -> Result:
 
 
 def test_html_escapes_everything() -> None:
-    page = html_report.render(result(HOSTILE))
+    # The lines around the evidence come from the source as well.
+    page = html_report.render(result(HOSTILE), lambda _, n: [(n, HOSTILE), (n + 1, "\t" + HOSTILE)])
     tags: list[tuple[str, list[str]]] = []
+    links: list[str] = []
 
     class Collect(HTMLParser):
         def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
             tags.append((tag, [k for k, _ in attrs]))
+            links.extend(v or "" for k, v in attrs if k == "href")
 
     Collect().feed(page)
     assert "img" not in [t for t, _ in tags]
     assert [t for t, _ in tags].count("script") == 1
-    assert not any(k.startswith("on") or k in ("src", "href") for _, keys in tags for k in keys)
+    assert not any(k.startswith("on") or k == "src" for _, keys in tags for k in keys)
+    assert links == ["#found"]  # Only to a section of the same page.
     assert "\x1b" not in page and "\u202e" not in page
     assert "default-src 'none'" in page and "http://" not in page and "https://" not in page
 

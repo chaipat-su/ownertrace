@@ -22,7 +22,7 @@ from ownertrace.core.ownership import (
 )
 from ownertrace.core.paths import Match, match
 from ownertrace.core.project import Project
-from ownertrace.core.requirement import All, Atom, Kind, Requirement, atoms, roles
+from ownertrace.core.requirement import All, AnyOf, Atom, Kind, Requirement, atoms, roles
 from ownertrace.frameworks.base import (
     add_path_ids,
     at,
@@ -491,7 +491,10 @@ class NestJS:
             return None  # FeatureFlagGuard: its metadata names features, not roles.
         parent = self._passport_base(symbol)
         if parent is not None and self._optional_login(symbol):
-            return None
+            # It reads the login if there is one, and lets everybody in.
+            handle = symbol.named("handleRequest")[0]
+            open_ = Atom(Kind.PUBLIC, "", evidence(symbol.module, handle.line))
+            return self._with_guard([open_], place)
         method = self.project.method(symbol, "canActivate", 1)
         if not isinstance(method, ir.Func) or method.body is None:
             return parent if parent is None else self._with_place(parent, place)
@@ -500,7 +503,7 @@ class NestJS:
     def _passport(self, expr: ir.Call, module: ir.Module, place: Evidence) -> Requirement | None:
         names = [t for a in expr.args for t in self.project.strings(module, a) or []]
         if any("anonymous" in n.lower() for n in names):
-            return None
+            return Atom(Kind.PUBLIC, "", place)
         return Atom(Kind.AUTHENTICATED, "", place)
 
     def _passport_base(self, cls: ir.Class) -> Requirement | None:
@@ -603,7 +606,10 @@ class NestJS:
         value = tracer.call(method, Value(cls=cls), {p.name: request for p in method.params[:1]})
         tracer.enforce(c for c in value.checks if c.owner is not False)
         owned = any(c.evidence.file for c in value.checks) or bool(tracer.found)
-        if owned:
+        if owned and _open_when(body):
+            why = f"{cls.name} also lets some requests in without an owner ({at(own)})"
+            items.append(AnyOf((Atom(Kind.OWNER, "", own), Atom(Kind.UNKNOWN, why, own))))
+        elif owned:
             items.append(Atom(Kind.OWNER, "", own))
         rejects = _rejects(method, self.project) or any(
             _rejects(m, self.project) for m in self._methods(cls) if m is not method
@@ -623,7 +629,9 @@ class NestJS:
             for line in c.module.lines[c.line - 1 : c.end_line]
         )
         if parent is None and not restricts and not owned:
-            if rejects and _LOGIN.search(source):
+            named = re.search(r"(?i)auth|jwt|token|login|session", cls.name)
+            refuses = named and _refuses_without_login(body)
+            if (rejects or refuses) and _LOGIN.search(source):
                 items.append(Atom(Kind.AUTHENTICATED, "", own))
             elif re.search(r"return\s+(Boolean\(|!!)?[\w.()]*(user|isAuthenticated\(\))\b", source):
                 items.append(Atom(Kind.AUTHENTICATED, "", own))
@@ -898,6 +906,67 @@ def _rejects(func: ir.Func, project: Project) -> bool:
             r"\.(status|sendStatus)\(\s*(40[13]|HttpStatus\.(UNAUTHORIZED|FORBIDDEN))", source
         )
     )
+
+
+def _refuses_without_login(body: tuple[ir.Stmt, ...]) -> bool:
+    """if (!token) throw new BadRequestException(...)"""
+    return any(
+        isinstance(s, ir.If)
+        and isinstance(s.test, ir.Not)
+        and _LOGIN.search(ir.simple_name(s.test.value) or "")
+        and bool(s.then)
+        and isinstance(s.then[-1], ir.Raise)
+        for s in ir.walk_statements(body)
+    )
+
+
+def _open_when(body: tuple[ir.Stmt, ...]) -> bool:
+    """A path through a guard that returns true without having looked at the user.
+
+    if (doc.visibility === "private") { if (!owner) throw ... } return true;
+    """
+
+    def on_user(test: ir.Expr) -> bool:
+        return any(
+            isinstance(e, ir.Name | ir.Attr | ir.Call) and _LOGIN.search(ir.simple_name(e) or "")
+            for e in ir.walk(test)
+        )
+
+    def on_state(test: ir.Expr) -> bool:
+        """The object decides: doc.visibility === "public", doc.isPublic"""
+        if isinstance(test, ir.Not):
+            return on_state(test.value)
+        if isinstance(test, ir.Binary) and test.op in ("==", "!="):
+            sides = (test.left, test.right)
+            return any(isinstance(s, ir.Attr) for s in sides) and any(
+                isinstance(s, ir.Lit) and s.value is not None for s in sides
+            )
+        return False
+
+    def visit(statements: tuple[ir.Stmt, ...]) -> str:
+        """How a request without a user leaves: "in", "out" or "on" to what follows."""
+        for stmt in statements:
+            if isinstance(stmt, ir.Raise):
+                return "out"
+            if isinstance(stmt, ir.Return):
+                passes = isinstance(stmt.value, ir.Lit) and stmt.value.value is True
+                return "in" if passes else "out"
+            if isinstance(stmt, ir.Block) and stmt.always:
+                left = visit(stmt.body)
+                if left != "on":
+                    return left
+            elif isinstance(stmt, ir.If):
+                then, other = visit(stmt.then), visit(stmt.other)
+                if on_user(stmt.test) or not on_state(stmt.test):
+                    if "out" in (then, other):
+                        return "out"
+                elif "in" in (then, other):
+                    return "in"
+                elif then == other != "on":
+                    return then
+        return "on"
+
+    return visit(body) == "in"
 
 
 def _pattern(path: str) -> str:

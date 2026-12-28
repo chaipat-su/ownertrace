@@ -77,6 +77,7 @@ def set_ownership(row: Row, tracer: Tracer) -> None:
     outcome = tracer.outcome(row.id_params)
     row.ownership = outcome.status
     row.ownership_evidence = outcome.evidence
+    row.checked_params = outcome.checked
     for reason in outcome.reasons:
         row.review(reason)
 

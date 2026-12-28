@@ -7,13 +7,14 @@ import json
 import sys
 from collections import Counter
 from collections.abc import Sequence
+from functools import lru_cache
 from pathlib import Path
 
 from ownertrace import __version__
 from ownertrace.analyze import analyze
 from ownertrace.core.model import SUPPORTED, AuthStatus, OwnershipStatus, Result
 from ownertrace.core.project import LANGUAGES, load
-from ownertrace.io.reader import Limits, SourceTree
+from ownertrace.io.reader import Limits, SourceTree, UnsafePath
 from ownertrace.lang.parser import SourceParser
 from ownertrace.report import csv_report, html_report
 from ownertrace.report.table import document
@@ -93,7 +94,7 @@ def _scan(tree: SourceTree, args: argparse.Namespace) -> int:
             # The byte order mark makes Excel read the file as UTF-8.
             args.csv.write_text(csv_report.render(result), encoding="utf-8-sig", newline="")
         if args.html:
-            page = html_report.render(result)
+            page = html_report.render(result, _snippets(tree))
             args.html.write_text(page, encoding="utf-8")
     except OSError as error:
         return _fail(f"cannot write the report: {error}")
@@ -101,6 +102,24 @@ def _scan(tree: SourceTree, args: argparse.Namespace) -> int:
     for path in outputs:
         print(f"Wrote {_printable(str(path))}")
     return 0
+
+
+def _snippets(tree: SourceTree, around: int = 3) -> html_report.Snippet:
+    """Source lines for the report, read again through the same safe reader."""
+
+    @lru_cache(maxsize=256)
+    def lines(path: str) -> tuple[str, ...]:
+        try:
+            return tuple(tree.read(path).decode("utf-8", "replace").split("\n"))
+        except (OSError, UnsafePath):
+            return ()
+
+    def snippet(path: str, line: int) -> list[tuple[int, str]]:
+        text = lines(path)
+        first, last = max(1, line - around), min(len(text), line + around)
+        return [(n, text[n - 1].expandtabs(4).rstrip()[:200]) for n in range(first, last + 1)]
+
+    return snippet
 
 
 def _summary(result: Result) -> None:
@@ -115,6 +134,7 @@ def _summary(result: Result) -> None:
         for r in supported
         if r.ownership is OwnershipStatus.NOT_FOUND
         and r.auth_status in (AuthStatus.AUTHENTICATED, AuthStatus.NO_CHECK_FOUND)
+        and not r.path_checked
     ]
     if review:
         print("Should be reviewed first, no ownership check found:")

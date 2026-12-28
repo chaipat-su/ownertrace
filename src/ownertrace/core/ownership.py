@@ -29,6 +29,7 @@ USER = "user"
 ROLE = "role"
 
 _MAX_DEPTH = 10
+_MAX_OPTIONS = 4
 _MAX_STEPS = 60_000
 _MAX_WEIGHT = 400
 
@@ -64,6 +65,10 @@ _PREDICATE = re.compile(
 _REQUEST = re.compile(r"^(switchTo(Http|Rpc|Ws)|getRequest|getRawRequest|getContext)$")
 _CONTEXT = re.compile(_REQUEST.pattern + r"|^(getType|getHandler|getClass|getResponse|getNext)$")
 _APPENDS = {"append", "extend", "push", "unshift", "add", "addAll", "insert"}
+# Values for a page template.
+_VIEW = {"addAttribute", "addFlashAttribute", "addAllAttributes", "addObject"}
+_REMOTE = {"HttpExchange", "GetExchange", "PostExchange", "PutExchange", "PatchExchange",
+           "DeleteExchange", "FeignClient", "RegisterRestClient"}  # fmt: skip
 _OR_THROW = re.compile(r"(?i)^(or_?else_?throw|get$|one$|scalar_?one$|.*or_?(fail|404|throw)$)")
 _COUNTS = re.compile(r"(?i)^(exists?|count|any$|some$)")
 _CHECK = re.compile(
@@ -73,6 +78,8 @@ _CHECK = re.compile(
 _FILTER = re.compile(
     r"(?i)^(filter|find(?!_?(last)?_?index)|where|removeif|takewhile|dropwhile|single)"
 )
+_NAMES_USER = re.compile(r"(?i)user|owner|member|author|account|customer|current|principal")
+_ACCOUNT = re.compile(r"(?i)^(users?|auth|account|session|api_?key|login|token)")
 _CONTAINER = re.compile(r"(?i)^(contains|includes|has|indexof|containskey|anymatch|some|any)$")
 _EQUALS = re.compile(
     r"(?i)^(equals|equalsignorecase|equals_?to|isequal|iseq|eq|is_?same|compareto|localecompare)$"
@@ -159,6 +166,7 @@ class Outcome:
     status: OwnershipStatus
     evidence: list[Evidence]
     reasons: list[str]
+    checked: list[IdParam] = field(default_factory=list)
 
 
 # Lets a framework name its own sources of the current user.
@@ -198,7 +206,9 @@ class Tracer:
         params = list(params)
         if not params:
             return Outcome(OwnershipStatus.NOT_APPLICABLE, [], [])
-        evidence: list[Evidence] = []
+        checks: list[Evidence] = []
+        unclear: list[Evidence] = []
+        uses: list[Evidence] = []
         reasons: list[str] = []
         missing: list[IdParam] = []
         unused: list[IdParam] = []
@@ -206,7 +216,7 @@ class Tracer:
         touched = self.used.union(*(labels for _, labels, _ in self.accesses))
         for param in params:
             if param.label in self.found:
-                evidence += self.found[param.label]
+                checks += self.found[param.label]
                 continue
             weak = [
                 c.evidence
@@ -216,7 +226,7 @@ class Tracer:
             opaque = self.unresolved.get(param.label, [])
             if weak:
                 unknown = True
-                evidence += weak
+                unclear += weak
                 reasons.append(
                     f"{param.name}: compared with the current user, but the comparison was not "
                     "seen to stop the request"
@@ -224,7 +234,7 @@ class Tracer:
             elif opaque:
                 unknown = True
                 place, why = opaque[0]
-                evidence.append(place)
+                unclear.append(place)
                 reasons.append(f"{param.name}: {why}")
             elif {param.label, _obj(param.label), _EVERYTHING} & self.cut:
                 unknown = True
@@ -235,21 +245,19 @@ class Tracer:
                 missing.append(param)
         if len(unused) == len(params):
             missing, unused = unused, []
-        evidence = list(dict.fromkeys(evidence))
         if missing and self.unlinked:
             unknown = True
-            evidence += self.unlinked
+            unclear += self.unlinked
             reasons.append(
                 f"{_listed(missing)}: the current user is compared with a value that could not "
                 "be linked to this parameter"
             )
         elif missing:
-            used = [
+            uses = [
                 place
                 for place, labels, _ in self.accesses
                 if any({p.label, _obj(p.label)} & labels for p in missing)
             ]
-            evidence += [e for e in dict.fromkeys(used) if e not in evidence][:3]
             lost = [p for p in missing if not {p.label, _obj(p.label)} & touched]
             seen = [p for p in missing if p not in lost]
             if lost:
@@ -267,11 +275,24 @@ class Tracer:
         covered = [p for p in params if p.label in self.found]
         if covered and (unknown or missing):
             reasons.append(f"{_listed(covered)}: a comparison with the current user was found")
+        checks.sort(key=lambda e: not _NAMES_USER.search(e.text))
+        # What needs a person comes first, a check that covers another parameter last.
+        evidence = list(
+            dict.fromkeys(
+                replace(place, shows=shows)
+                for shows, places in (
+                    ("unclear", unclear),
+                    ("use", list(dict.fromkeys(uses))[:3]),
+                    ("check", checks),
+                )
+                for place in places
+            )
+        )
         if unknown:
-            return Outcome(OwnershipStatus.UNKNOWN, evidence, reasons)
+            return Outcome(OwnershipStatus.UNKNOWN, evidence, reasons, covered)
         if missing:
-            return Outcome(OwnershipStatus.NOT_FOUND, evidence, reasons)
-        return Outcome(OwnershipStatus.FOUND, evidence, reasons)
+            return Outcome(OwnershipStatus.NOT_FOUND, evidence, reasons, covered)
+        return Outcome(OwnershipStatus.FOUND, evidence, reasons, covered)
 
     def evidence(self, module: ir.Module, line: int) -> Evidence:
         text = module.lines[line - 1].strip() if 0 < line <= len(module.lines) else ""
@@ -441,6 +462,8 @@ class Tracer:
         else_ends = self._run(stmt.other, else_env)
         if test.checks:
             refused = _refuses(stmt.then), _refuses(stmt.other)
+            if not any(refused):
+                refused = _drops(stmt.then, stmt.test), _drops(stmt.other, stmt.test)
             if any(refused) and not all(refused):
                 # "if (owner == user) throw" keeps the owner out, which protects nobody else.
                 wanted = refused[1]
@@ -546,13 +569,13 @@ class Tracer:
         texts = self.project.strings(env.module, expr)
         if texts and len(texts) == 1:
             return Value(text=texts[0])
-        if name in env.module.variables:
-            value = env.module.variables[name]
-            if isinstance(value, ir.Call):
-                made = ir.simple_name(value.func)
-                cls = self.project.resolve(env.module, made) if made else None
-                if isinstance(cls, ir.Class):
-                    return Value(cls=cls)
+        # orders = OrderRepository(), here or in the module it is imported from
+        variable = self.project.variable(env.module, name)
+        if variable is not None and isinstance(variable[1], ir.Call):
+            made = ir.simple_name(variable[1].func)
+            cls = self.project.resolve(variable[0], made) if made else None
+            if isinstance(cls, ir.Class):
+                return Value(cls=cls)
         return NOTHING
 
     def _attribute(self, obj: Value, name: str) -> Value:
@@ -595,6 +618,9 @@ class Tracer:
         left, right = self.eval(expr.left, env), self.eval(expr.right, env)
         checks = left.checks | right.checks
         if expr.op in ("==", "!=", "in", "not in"):
+            if _is_truth(expr.left) or _is_truth(expr.right):
+                # (order.paid_at is not None) == bool(payer) compares no identity.
+                return Value(left.all_labels() | right.all_labels(), _unclear(checks))
             made = self._compare(left, right, env.module, expr.line)
             if not made:
                 made = self._loose(expr, left, right, env.module)
@@ -615,6 +641,8 @@ class Tracer:
             trusted = self._trusted(user.all_labels())
             if USER not in user.all_labels() and len(covers) > 1:
                 trusted = False  # A whole request body next to a verified object proves nothing.
+            if USER not in user.all_labels() and all(p in self.found for p in covers):
+                continue  # Two values that are both verified already.
             if covers and trusted:
                 check = Check(self.evidence(module, line), covers)
                 self.pending[check] = None
@@ -627,9 +655,19 @@ class Tracer:
         """The current user is compared with something whose origin was lost."""
         for user, other, source in ((left, right, expr.right), (right, left, expr.left)):
             if USER in user.all_labels() and not _params(user.all_labels()):
+                if self._own_record(source, module):
+                    continue
                 if not other.all_labels() and other.text is None and _is_reference(source):
                     return frozenset({Check(self.evidence(module, expr.line), frozenset())})
         return frozenset()
+
+    def _own_record(self, source: ir.Expr, module: ir.Module) -> bool:
+        """User.id == current.id selects the user, which says nothing about another object."""
+        if not isinstance(source, ir.Attr) or not isinstance(source.obj, ir.Name):
+            return False
+        return isinstance(self.project.resolve(module, source.obj.id), ir.Class) and (
+            source.name == "id" or bool(_ACCOUNT.match(source.obj.id))
+        )
 
     def _trusted(self, labels: frozenset[str]) -> bool:
         """The value is known to belong to the current user."""
@@ -696,7 +734,71 @@ class Tracer:
             if this.cls is None:
                 this = replace(this, cls=target.owner)
             return self.call(target, this, self.bind(target.params, args, kwargs, target.module))
+        if isinstance(target, Ambiguous):
+            target = self._by_declared_type(target, expr.args, env)
+        if isinstance(target, ir.Func) and target.body is not None:
+            holder = env.this if not isinstance(func, ir.Attr) else receiver
+            return self.call(target, holder, self.bind(target.params, args, {}, target.module))
+        if isinstance(target, Ambiguous):
+            agreed = self._all_unchecked(target, receiver if receiver.cls else env.this, args)
+            if agreed is not None:
+                return agreed
         return self._library(expr, name, receiver, args, kwargs, target, env)
+
+    def _by_declared_type(
+        self, target: Ambiguous, args: tuple[ir.Expr, ...], env: Env
+    ) -> ir.Func | Ambiguous:
+        """Overloads that differ in the outer type: Page<Order> against Order."""
+        if env.func is None:
+            return target
+        types = {p.name: p.type for p in env.func.params}
+        for stmt in ir.walk_statements(env.func.body or ()):
+            if isinstance(stmt, ir.Assign) and isinstance(stmt.target, ir.Name) and stmt.type:
+                types[stmt.target.id] = stmt.type
+        given = [_outer(types.get(a.id)) if isinstance(a, ir.Name) else "" for a in args]
+        fits = [
+            f
+            for f in target.options
+            if all(not g or g == _outer(p.type) for g, p in zip(given, f.params, strict=False))
+        ]
+        # Implementations of one interface have the same types, so they all stay.
+        return fits[0] if len(fits) == 1 and any(given) else target
+
+    def _all_unchecked(self, target: Ambiguous, this: Value, args: list[Value]) -> Value | None:
+        """Which overload or implementation runs does not matter if none of them checks a user."""
+        options = target.options
+        if not 1 < len(options) <= _MAX_OPTIONS or any(f.body is None for f in options):
+            return None
+        kept = (
+            {k: list(v) for k, v in self.found.items()},
+            dict(self.pending),
+            set(self.enforced),
+            {k: list(v) for k, v in self.unresolved.items()},
+            list(self.accesses),
+            list(self.unlinked),
+            set(self.used),
+            set(self.cut),
+            dict(self._memo),
+        )
+        values = []
+        for func in options:
+            holder = this if this.cls and func.owner in self.project.ancestry(this.cls) else NOTHING
+            values.append(self.call(func, holder, self.bind(func.params, args, {}, func.module)))
+        same = (self.found, self.pending, self.enforced, self.unresolved, self.unlinked, self.cut)
+        if same == (*kept[:4], kept[5], kept[7]) and not any(v.checks for v in values):
+            return join(values)
+        (
+            self.found,
+            self.pending,
+            self.enforced,
+            self.unresolved,
+            self.accesses,
+            self.unlinked,
+            self.used,
+            self.cut,
+            self._memo,
+        ) = kept
+        return None
 
     def _has_member(self, receiver: Value, name: str) -> bool:
         """Record components and fluent accessors: order.ownerId()."""
@@ -846,6 +948,11 @@ class Tracer:
         if isinstance(expr.func, ir.Attr) and ir.simple_name(expr.func.obj) == "super":
             return Value(given)  # The base class belongs to a library.
 
+        if name in ("get", "pop", "getOrDefault") and args and args[0].text and receiver.parts:
+            # options.get("user_id"): the value under that key, or any of them.
+            part = receiver.part(args[0].text)
+            return join([part or Value(receiver.all_labels()), *args[1:]])
+
         # Accessors: order.getUserId() is order.userId.
         if not values:
             accessed = _property(name) or (name if self._has_member(receiver, name) else None)
@@ -918,6 +1025,9 @@ class Tracer:
             return True  # ", ".join(names)
         if not isinstance(func, ir.Name) or func.id in env.names:
             return False
+        made = self.project.variable(env.module, func.id)
+        if made is not None and isinstance(made[1], ir.Call):  # _CODE = re.compile(...)
+            return self._standard(made[1].func, replace(env, module=made[0]))
         source = self.project.import_source(env.module, func.id) or ""
         return source.partition(".")[0] in sys.stdlib_module_names
 
@@ -948,6 +1058,8 @@ class Tracer:
         reads, writes = bool(_READ.match(name)), bool(_WRITE.match(name))
         if name == "exec" and self.project.language == "java":
             return None  # Runtime.exec
+        if name in _VIEW or re.search(r"(?i)(pattern|regex)$", receiver_name):
+            return None
         creates = bool(_CREATE.match(name)) and not (
             # Collection methods, not data access.
             self.project.language == "java" and name in ("add", "put", "addAll")
@@ -958,6 +1070,11 @@ class Tracer:
         if isinstance(target, Ambiguous):
             self.opaque(everything, place, f"several implementations of {target.name}")
             return Value(_loaded(everything))
+        if isinstance(target, ir.Func) and target.body is None and target.owner is not None:
+            marks = {a.name for a in (*target.annotations, *target.owner.annotations)}
+            if marks & _REMOTE:
+                self.opaque(ids, place, f"{target.qualified} calls another service, which decides")
+                return Value(_loaded(everything))
         if name == "execute" and re.search(r"(?i)(bus|mediator|client)$", receiver_name):
             self.opaque(
                 ids, place, f"{receiver_name}.{name}() hands the request to another handler"
@@ -1155,9 +1272,21 @@ def _is_reference(expr: ir.Expr) -> bool:
     return isinstance(expr, ir.Name | ir.Attr | ir.Call) and name.upper() != name
 
 
+def _is_truth(expr: ir.Expr) -> bool:
+    if isinstance(expr, ir.Call):
+        return ir.simple_name(expr) in ("bool", "len", "Boolean")
+    return isinstance(expr, ir.Not) or (
+        isinstance(expr, ir.Binary) and expr.op in ("==", "!=", "in", "not in", "<", ">")
+    )
+
+
 def _innermost(declared: str | None) -> str:
     names = re.findall(r"\w+", declared or "")
     return names[-1] if names else ""
+
+
+def _outer(declared: str | None) -> str:
+    return (declared or "").partition("<")[0].strip().rpartition(".")[2]
 
 
 def _property(name: str) -> str | None:
@@ -1170,7 +1299,7 @@ def _property(name: str) -> str | None:
 def _benign_name(name: str) -> bool:
     return bool(
         re.match(
-            r"(?i)(log|debug|info|warn|error|trace|print|format|put|append|to_?|build|ok|status|"
+            r"(?i)(publish|emit|notify|xadd$|handle_?event|dispatch_?event|track|audit|log|debug|info|warn|error|trace|print|format|put|append|to_?|build|ok|status|"
             r"body|of|from|map|parse|value|str|int|json|pop$|(full)?match$|sub$|split$|strip$|lower$|upper$|model_\w+$|parse_obj$|reduce$|(has|get|set|del|is|call)(attr|instance|able)$|omit$|"
             r"pick$|clone(deep)?$|structuredClone|plainToInstance|instanceToPlain|plainToClass)",
             name,
@@ -1276,6 +1405,19 @@ def _refuses(body: tuple[ir.Stmt, ...]) -> bool:
     return _raises(body) or any(
         isinstance(s, ir.Return) and s.value is not None and _REFUSAL.search(ir.text(s.value))
         for s in ir.walk_statements(body)
+    )
+
+
+def _drops(body: tuple[ir.Stmt, ...], test: ir.Expr) -> bool:
+    """if order.owner_id != user.id: order = None"""
+    tested = {e.id for e in ir.walk(test) if isinstance(e, ir.Name)}
+    return any(
+        isinstance(s, ir.Assign)
+        and isinstance(s.target, ir.Name)
+        and s.target.id in tested
+        and isinstance(s.value, ir.Lit)
+        and s.value.value is None
+        for s in body
     )
 
 

@@ -48,6 +48,8 @@ class Evidence:
     file: str
     line: int
     text: str
+    # What the place shows: "check", "use" or "unclear". Empty for an access rule.
+    shows: str = field(default="", compare=False)
 
     def __str__(self) -> str:
         return f"{self.file}:{self.line} {self.text}"
@@ -93,7 +95,15 @@ class Row:
     id_params: list[IdParam] = field(default_factory=list)
     ownership: OwnershipStatus = OwnershipStatus.UNKNOWN
     ownership_evidence: list[Evidence] = field(default_factory=list)
+    # The parameters that are compared with the current user.
+    checked_params: list[IdParam] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
+
+    @property
+    def path_checked(self) -> bool:
+        """The object in the path is checked, and only other IDs of the request are not."""
+        rest = [p for p in self.id_params if p not in self.checked_params]
+        return bool(self.checked_params) and all(p.source != "path" for p in rest)
 
     def review(self, reason: str) -> None:
         if reason not in self.reasons:

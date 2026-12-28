@@ -69,7 +69,10 @@ def _endpoint(row: Row) -> dict[str, Any]:
         "auth_status": row.auth_status.value,
         "roles": row.roles,
         "auth_source": [_place(e) for e in row.auth_evidence],
-        "object_id_params": [{"in": p.source, "name": p.name} for p in row.id_params],
+        "object_id_params": [
+            {"in": p.source, "name": p.name, "checked": p in row.checked_params}
+            for p in row.id_params
+        ],
         "ownership_check": row.ownership.value,
         "ownership_source": [_place(e) for e in row.ownership_evidence],
         "review_reason": row.reasons,

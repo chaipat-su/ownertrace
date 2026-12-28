@@ -15,9 +15,16 @@ def lower_python(path: str, parsed: Parsed) -> ir.Module:
 
 class _Python(Lowering):
     def run(self) -> ir.Module:
+        # Imports inside functions, common where two modules need each other.
+        self._late: dict[str, ir.Import | None] = {}
         for node in named(self.root):
             self._top(node)
-        return self.module
+        module = self.module
+        known = {**module.variables, **module.classes, **module.functions, **module.imports}
+        for name, found in self._late.items():
+            if found is not None and name not in known:
+                module.imports[name] = found
+        return module
 
     def _top(self, node: Node) -> None:
         if node.type in ("import_statement", "import_from_statement"):
@@ -38,6 +45,16 @@ class _Python(Lowering):
                 self.module.statements.append(stmt)
                 if isinstance(stmt, ir.Assign) and isinstance(stmt.target, ir.Name):
                     self.module.variables[stmt.target.id] = stmt.value
+
+    def _late_import(self, node: Node) -> None:
+        source = self.text(node.child_by_field_name("module_name"))
+        for item in node.children_by_field_name("name"):
+            name = self.text(item.child_by_field_name("name") or item)
+            alias = item.child_by_field_name("alias")
+            local = self.text(alias) if alias else name
+            made = ir.Import(source, name)
+            # The same name for two different things is not guessed.
+            self._late[local] = made if self._late.get(local, made) == made else None
 
     def _import(self, node: Node) -> None:
         if node.type == "import_statement":
@@ -240,9 +257,10 @@ class _Python(Lowering):
                     return ()
                 value_ = ir.Lambda(tuple(p.name for p in made.params), made.body or (), at)
                 return (ir.Assign(ir.Name(made.name, at), value_, at),)
-            case (
-                "pass_statement" | "import_statement" | "import_from_statement" | "class_definition"
-            ):
+            case "import_from_statement":
+                self._late_import(node)
+                return ()
+            case "pass_statement" | "import_statement" | "class_definition":
                 return ()
         header = [self.expr(c) for c in named(node) if not c.type.endswith(("block", "clause"))]
         blocks = [

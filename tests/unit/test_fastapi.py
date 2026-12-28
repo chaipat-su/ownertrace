@@ -448,3 +448,168 @@ def test_a_router_included_by_keyword_reaches_the_application(run: Analyze) -> N
     assert service(run, files, "plain", "/plain").auth_status is Auth.NO_CHECK_FOUND
     files["app/main.py"] = files["app/main.py"].replace("    app.include_router(router=top)\n", "")
     assert service(run, files, "plain", "/plain").auth_status is Auth.UNKNOWN
+
+
+SINGLETON = {
+    "app/main.py": """
+from fastapi import FastAPI
+from app.docs import router
+app = FastAPI()
+app.include_router(router)
+""",
+    "app/auth.py": """
+from fastapi import Depends, HTTPException
+from fastapi.security import OAuth2PasswordBearer
+from app.users import Users, ENABLE_TOKENS
+scheme = OAuth2PasswordBearer(tokenUrl="login")
+def get_current_user(token: str = Depends(scheme)):
+    user = Users.by_id(decode(token).sub)
+    if user is None:
+        raise HTTPException(401)
+    return user
+def tokens_enabled():
+    if not ENABLE_TOKENS:
+        raise HTTPException(403, "Tokens are disabled.")
+""",
+    "app/users.py": """
+ENABLE_TOKENS = True
+class User(Base):
+    id = Column(Text)
+class UserTable:
+    def by_id(self, user_id):
+        return session.execute(select(User).where(User.id == user_id)).scalar()
+Users = UserTable()
+""",
+    "app/store.py": """
+class Doc(Base):
+    id = Column(Text)
+    owner_id = Column(Text)
+class DocTable:
+    def by_id(self, id):
+        return session.get(Doc, id)
+    def of_user(self, id, user_id):
+        return session.execute(select(Doc).filter_by(id=id, owner_id=user_id)).scalar()
+    def listed(self, id, options):
+        query = select(Doc).where(Doc.id == id)
+        user_id = options.get("user_id")
+        return session.execute(query.where(Doc.owner_id == user_id)).scalar()
+Docs = DocTable()
+""",
+    "app/docs.py": """
+from fastapi import APIRouter, Depends, HTTPException
+from app.auth import get_current_user, tokens_enabled
+from app.events import publish
+from app.store import Docs
+router = APIRouter()
+
+@router.get("/open/{doc_id}")
+def open_doc(doc_id: str, user=Depends(get_current_user)):
+    doc = Docs.by_id(doc_id)
+    publish("doc.read", user, doc_id)
+    return doc
+
+@router.get("/own/{doc_id}")
+def own_doc(doc_id: str, user=Depends(get_current_user)):
+    return Docs.of_user(doc_id, user.id)
+
+@router.get("/listed/{doc_id}")
+def listed_doc(doc_id: str, user=Depends(get_current_user)):
+    return Docs.listed(doc_id, {"user_id": user.id})
+
+@router.get("/dropped/{doc_id}")
+def dropped_doc(doc_id: str, user=Depends(get_current_user)):
+    doc = Docs.by_id(doc_id)
+    if doc and doc.owner_id != user.id:
+        doc = None
+    return doc
+
+@router.get("/late/{doc_id}")
+def late_doc(doc_id: str, user=Depends(get_current_user)):
+    from app.grants import Grants
+    if not Grants.allowed(doc_id, user.id):
+        raise HTTPException(403)
+    return Docs.by_id(doc_id)
+
+@router.get("/flags/{doc_id}")
+def flags_doc(doc_id: str, user=Depends(get_current_user)):
+    doc = Docs.by_id(doc_id)
+    if (doc.archived is not None) == bool(user.id):
+        raise HTTPException(409)
+    return doc
+
+@router.get("/setting/{doc_id}", dependencies=[Depends(tokens_enabled)])
+def setting_doc(doc_id: str):
+    return Docs.by_id(doc_id)
+
+@router.get("/unknown/{doc_id}")
+def unknown_doc(doc_id: str, user=Depends(get_current_user)):
+    from outside import policy
+    return policy.apply(doc_id, user.id)
+""",
+    "app/events.py": """
+from app.users import Users
+def publish(name, actor, subject_id):
+    sender = Users.by_id(actor.id)
+    sink.handle_event(name, sender, subject_id)
+""",
+    "app/grants.py": """
+class Grant(Base):
+    doc_id = Column(Text)
+    user_id = Column(Text)
+class GrantTable:
+    def allowed(self, doc_id, user_id):
+        return session.execute(select(Grant).filter_by(doc_id=doc_id, user_id=user_id)).scalar()
+Grants = GrantTable()
+""",
+}
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        # An event about the request neither checks nor hides anything.
+        ("open", Own.NOT_FOUND),
+        ("own", Own.FOUND),
+        ("listed", Own.FOUND),
+        ("dropped", Own.FOUND),
+        ("late", Own.FOUND),
+        ("flags", Own.NOT_FOUND),
+        ("unknown", Own.UNKNOWN),
+    ],
+)
+def test_objects_made_in_another_module_are_followed(
+    run: Analyze, name: str, expected: Own
+) -> None:
+    row = service(run, SINGLETON, f"{name}_doc", f"/{name}/{{doc_id}}")
+    assert (row.auth_status, row.ownership) == (Auth.AUTHENTICATED, expected), row.reasons
+
+
+def test_a_setting_that_closes_a_route_is_not_a_login(run: Analyze) -> None:
+    row = service(run, SINGLETON, "setting_doc", "/setting/{doc_id}")
+    assert row.auth_status is Auth.NO_CHECK_FOUND
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("return Response('Invalid request origin', status_code=403)", Auth.NO_CHECK_FOUND),
+        ("return Response('No valid token', status_code=403)", Auth.UNKNOWN),
+    ],
+)
+def test_middleware_that_refuses(run: Analyze, line: str, expected: Auth) -> None:
+    files = {
+        **SINGLETON,
+        "app/main.py": f"""
+from fastapi import FastAPI
+from app.docs import router
+class Gate:
+    async def dispatch(self, request, call_next):
+        if self.odd(request):
+            {line}
+        return await call_next(request)
+app = FastAPI()
+app.add_middleware(Gate)
+app.include_router(router)
+""",
+    }
+    assert service(run, files, "setting_doc", "/setting/{doc_id}").auth_status is expected
