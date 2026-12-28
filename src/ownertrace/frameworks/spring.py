@@ -35,6 +35,8 @@ _PRE_POST = {"PreAuthorize", "PostAuthorize", "PreFilter", "PostFilter"}
 _JSR250 = {"RolesAllowed", "PermitAll", "DenyAll"}
 _SECURITY = _PRE_POST | _JSR250 | {"Secured"}
 _BUILD_FILES = ("pom.xml", "build.gradle", "build.gradle.kts")
+_REFUSES = re.compile(r"(?i)unauthori[sz]ed|forbidden|sendError|\b40[13]\b|return false|throw new")
+_REGISTERS = re.compile(r"FilterRegistrationBean|addInterceptor\(")
 _WEB_HOOKS = {"HandlerInterceptor", "HandlerInterceptorAdapter", "Filter", "OncePerRequestFilter",
               "GenericFilterBean", "AsyncHandlerInterceptor"}  # fmt: skip
 _FOREIGN = re.compile(
@@ -106,6 +108,8 @@ class Spring:
         set_auth(row, All(tuple(parts)) if len(parts) > 1 else (parts[0] if parts else None))
         if row.auth_status is AuthStatus.NO_CHECK_FOUND:
             self._explain_missing(row, func)
+        elif row.auth_status is AuthStatus.PUBLIC:
+            self._explain_registered(row, func)
         self._explain_services(row, services)
         self._explain_aspects(row, func, cls)
         if func.broken:
@@ -214,11 +218,14 @@ class Spring:
 
     def _from_libraries(self, file: str) -> list[Chain]:
         """Chains of modules this application is built from, such as a shared security module."""
+        seen = self._libraries(file)
+        return [c for c in self.filters.chains if _source_root(c.module.path).rstrip("/") in seen]
+
+    def _libraries(self, file: str) -> set[str]:
         ours = self._build_for(file)
         if ours is None or ours[0].rpartition("/")[0] != _source_root(file).rstrip("/"):
-            return []
+            return set()
         applications = self._applications()
-        roots = {_source_root(c.module.path) for c in self.filters.chains} - applications
         texts, seen = [ours[1]], set[str]()
         while texts:
             text = texts.pop()
@@ -229,12 +236,7 @@ class Spring:
                     if _mentions(text, name):
                         seen.add(folder)
                         texts.append(build)
-        return [
-            c
-            for c in self.filters.chains
-            if _source_root(c.module.path) in roots
-            and _source_root(c.module.path).rstrip("/") in seen
-        ]
+        return seen
 
     def _applications(self) -> set[str]:
         return {
@@ -476,6 +478,31 @@ class Spring:
         elif not row.reasons:
             row.review("no filter chain, method annotation or security dependency was found")
 
+    def _explain_registered(self, row: Row, func: ir.Func) -> None:
+        """permitAll() of a filter chain says nothing about filters outside of the chain."""
+        file = func.module.path
+        near = {_source_root(file).rstrip("/")} | self._libraries(file)
+        for hook in self._hooks:
+            source = "\n".join(hook.module.lines[hook.line - 1 : hook.end_line])
+            if not _REFUSES.search(source):
+                continue
+            for owner in self.project.classes():
+                if _source_root(owner.module.path).rstrip("/") not in near:
+                    continue
+                for method in owner.methods:
+                    lines = owner.module.lines[method.line - 1 : method.end_line]
+                    text = "\n".join(lines)
+                    if not re.search(rf"\b{hook.name}\b", text) or not _REGISTERS.search(text):
+                        continue
+                    place = evidence(owner.module, method.line)
+                    row.auth_status = AuthStatus.UNKNOWN
+                    row.auth_evidence.append(place)
+                    row.review(
+                        f"the filter rules let everybody in, but {hook.name} is registered "
+                        f"separately and can refuse requests ({place.file}:{place.line})"
+                    )
+                    return
+
     def _explain_services(self, row: Row, services: list[ir.Func]) -> None:
         for service in services[:5]:
             mark, module = self._marks(service, service.owner)[0][0]
@@ -553,6 +580,23 @@ class _Conversion:
             and re.fullmatch(r"has(Any|All)?(Role|Authority|Roles|Authorities)", name)
         ):
             return self._roles(name, expr.args)
+        if (
+            isinstance(expr, ir.Call)
+            and isinstance(expr.func, ir.Attr)
+            and isinstance(expr.func.obj, ir.Name)
+            and expr.args
+            and re.fullmatch(
+                r"has(Any|All)?(Perm(i|s|ission|issions)?|Roles?|Authority|Authorities)", name
+            )
+        ):
+            # @perms.hasPermission("order:read"), if the bean is in the source tree.
+            bean = self.names.get(expr.func.obj.id)
+            texts = [self.project.strings(self.module, a) for a in expr.args]
+            known = bean is not None and bean.cls is not None
+            if known and bean and bean.cls and all(texts):
+                method = self.project.method(bean.cls, name, len(expr.args))
+                if method is not None:
+                    return self._roles(name, expr.args)
         return self._custom(expr)
 
     def _roles(self, name: str, args: tuple[ir.Expr, ...]) -> Requirement:

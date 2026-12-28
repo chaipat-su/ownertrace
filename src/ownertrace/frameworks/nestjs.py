@@ -46,6 +46,8 @@ _NOT_AUTH = re.compile(
 )
 _ACCESS_NAME = re.compile(r"(?i)auth|role|permission|policy|jwt|login|user|access")
 _API_KEY = re.compile(r"(?i)api_?key")
+_TOKEN_SCOPE = re.compile(r"(?i)(api_?key|o_?auth|token)_?scopes?|(require|need)\w*session")
+_VERIFIES = re.compile(r"(?i)(auth|verify|validate|check|login|resolve_?user|get_?user)")
 _LOGIN = re.compile(r"(?i)user|jwt|token|session|authorization|passport|cookie|api_?key")
 _AUTH_DECORATOR = re.compile(
     r"(?i)^(?!api)(auth(?!or)|.*(guard|roles?$|permission|polic(y|ies)|protected|secured|public$))"
@@ -101,6 +103,7 @@ class NestJS:
         self._through: Evidence | None = None
         self._unresolved: set[str] = set()
         self._path_readers: dict[ir.Func, bool] = {}
+        self._throwers: set[str] | None = None
         self._key_options: dict[str, Evidence | None] = {}
         self._global: list[tuple[ir.Expr, ir.Module, Evidence]] = []
         self._middleware: list[_Applied] = []
@@ -624,6 +627,12 @@ class NestJS:
         """Combine what the metadata says with what the guard does without metadata."""
         body = method.body or ()
         own = evidence(method.module, method.line)
+        answers = [s.value for s in ir.walk_statements(body) if isinstance(s, ir.Return)]
+        if parent is None and answers and not _raises(body):
+            helpers = {ir.simple_name(e) for e in ir.walk(body) if isinstance(e, ir.Call)}
+            refuses = bool(helpers.intersection(self._raising()))
+            if not refuses and all(isinstance(a, ir.Lit) and a.value is True for a in answers):
+                return None  # It only prepares something, such as a log entry.
         metadata = self._metadata(handler)
         items: list[Requirement] = [] if parent is None else [parent]
         restricts = False
@@ -642,6 +651,9 @@ class NestJS:
                 why = f"the value of the metadata {key!r} cannot be read ({at(found.evidence)})"
                 items.append(Atom(Kind.UNKNOWN, why, found.evidence))
                 restricts = True
+            elif found is not None and _TOKEN_SCOPE.search(key):
+                # A scope limits what an API key or an OAuth token may do, not a login.
+                items.append(Atom(Kind.AUTHENTICATED, "", found.evidence))
             elif found is not None and (found.flag and not found.values):
                 if _PUBLIC_KEY.search(key):
                     return Atom(Kind.PUBLIC, "", found.evidence)
@@ -697,7 +709,10 @@ class NestJS:
         )
         if parent is None and not restricts and not owned:
             named = re.search(r"(?i)auth|jwt|token|login|session", cls.name)
-            refuses = named and _refuses_without_login(body)
+            called = {ir.simple_name(e) or "" for e in ir.walk(body) if isinstance(e, ir.Call)}
+            # request.user = await this.auth.authenticate(request), which throws
+            delegated = any(_VERIFIES.match(n) for n in called & self._raising())
+            refuses = bool(named) and (_refuses_without_login(body) or delegated)
             if (rejects or refuses) and _LOGIN.search(source):
                 items.append(Atom(Kind.AUTHENTICATED, "", own))
             elif re.search(r"return\s+(Boolean\(|!!)?[\w.()]*(user|isAuthenticated\(\))\b", source):
@@ -709,6 +724,14 @@ class NestJS:
         if not items:
             return None
         return self._with_guard(items, place)
+
+    def _raising(self) -> set[str]:
+        """Names of the methods and functions in this project that can throw."""
+        if self._throwers is None:
+            methods = [m for c in self.project.classes() for m in c.methods]
+            methods += [f for m in self.project.modules.values() for f in m.functions.values()]
+            self._throwers = {m.name for m in methods if _raises(m.body or ())}
+        return self._throwers
 
     def _reads_path(self, cls: ir.Class, method: ir.Func, request: Value) -> bool:
         """False if neither the guard nor what it calls can look at a path parameter."""
@@ -1051,3 +1074,7 @@ def _is_user(expr: ir.Expr, module: ir.Module) -> bool:
     if isinstance(expr, ir.Attr) and expr.name in ("authorization", "Authorization"):
         return ir.text(expr.obj).endswith("headers")
     return False
+
+
+def _raises(body: tuple[ir.Stmt, ...]) -> bool:
+    return any(isinstance(s, ir.Raise) for s in ir.walk_statements(body))

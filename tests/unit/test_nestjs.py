@@ -663,3 +663,76 @@ export class OrdersController {{
     }
     row = run(files, "ts_nestjs", "OrdersController.find", "GET", "/orders/:id")
     assert (row.auth_status, row.roles) == (expected, roles), row.reasons
+
+
+def shared(run: Analyze, marks: str, guard: str = "") -> Row:
+    files = {
+        "libs/kit/package.json": '{ "name": "@shop/kit" }',
+        "libs/kit/src/index.ts": "export * from './marks';\nexport * from './guards';\n",
+        "libs/kit/src/marks.ts": """
+export const OAuthScope = (scope: string) => SetMetadata('oauthScope', scope);
+export const RequireSession = () => SetMetadata('requireSessionAuth', true);
+""",
+        "libs/kit/src/guards.ts": """
+import { AuthGuard } from '@nestjs/passport';
+export class JwtGuard extends AuthGuard('jwt') {
+  constructor(private reflector: Reflector) { super(); }
+  canActivate(ctx) {
+    const scope = this.reflector.get('oauthScope', ctx.getHandler());
+    const session = this.reflector.get('requireSessionAuth', ctx.getHandler());
+    return super.canActivate(ctx);
+  }
+}
+export class LogGuard {
+  canActivate(ctx) {
+    const request = ctx.switchToHttp().getRequest();
+    this.logs.write(request.user, clientIp(request));
+    return true;
+  }
+}
+export class SessionGuard {
+  constructor(private auth: AuthService) {}
+  async canActivate(ctx) {
+    const request = ctx.switchToHttp().getRequest();
+    request.user = await this.auth.authenticate(request.headers);
+    return true;
+  }
+}
+export class AuthService {
+  async authenticate(headers) {
+    const user = await this.sessions.find(headers.cookie);
+    if (!user) { throw new UnauthorizedException(); }
+    return user;
+  }
+}
+""",
+        "apps/api/src/orders.controller.ts": f"""
+import {{ JwtGuard, LogGuard, SessionGuard, OAuthScope, RequireSession }} from '@shop/kit';
+@Controller('orders')
+export class OrdersController {{
+  constructor(private orders: OrderRepository) {{}}
+  @Get(':id')
+  {marks}
+  find(@Param('id') id: string) {{ return this.orders.findById(id); }}
+}}
+""",
+    }
+    return run(files, "ts_nestjs", "OrdersController.find", "GET", "/orders/:id")
+
+
+@pytest.mark.parametrize(
+    ("marks", "expected"),
+    [
+        # A scope limits a token. It is not a role that a person needs.
+        ("@UseGuards(JwtGuard) @OAuthScope('read')", Auth.AUTHENTICATED),
+        ("@UseGuards(JwtGuard) @RequireSession()", Auth.AUTHENTICATED),
+        ("@UseGuards(SessionGuard)", Auth.AUTHENTICATED),
+        # It lets every request through, although it reads the user.
+        ("@UseGuards(LogGuard)", Auth.NO_CHECK_FOUND),
+        ("@UseGuards(MissingGuard)", Auth.UNKNOWN),
+    ],
+)
+def test_guards_from_a_package_of_the_repository(run: Analyze, marks: str, expected: Auth) -> None:
+    row = shared(run, marks)
+    assert (row.auth_status, row.roles) == (expected, ""), row.reasons
+    assert row.ownership is Own.NOT_FOUND, row.reasons

@@ -79,6 +79,25 @@ _FILTER = re.compile(
     r"(?i)^(filter|find(?!_?(last)?_?index)|where|removeif|takewhile|dropwhile|single)"
 )
 _NAMES_USER = re.compile(r"(?i)user|owner|member|author|account|customer|current|principal")
+# Static access to the login that a filter stored for this request.
+_LOGIN_HOLDER = re.compile(
+    r"^\w*(Security|Auth|User|Login|Member|Account|Token|Jwt|Stp)\w*(Context|Holder|Utils?|Helper|Kit)$"
+)
+_HELD_USER = re.compile(
+    r"^get((Current|Login|Sys|Auth|Token)?(User|Member|Account|Login)(Id|Name|Info|Detail\w*|AsLong|"
+    r"AsString)?)?$|^(currentUser|user|loginUser)(Id)?$"
+)
+# Names of functions that decide about access. They are never called harmless.
+_ACCESS_TEST = re.compile(
+    r"^(has|can|may|check|assert|ensure|require|verify|validate|authorize|is|should)\w*"
+    r"(Permission|Access|Owner|Member|[a-z]Admin|Authori[sz]ed|Authority|Allowed|Belongs|"
+    r"CurrentUser|CanEdit|CanView|CanRead)\w*$|\w(From|To|For|Of)CurrentUser$"
+    r"|^(has|can|may|check|assert|ensure|require|verify|validate|is|should)_\w*"
+    r"(permission|access|owner|member|_admin|authori[sz]ed|belongs|current_user)\w*$"
+)
+_OWNER_FIELD = re.compile(
+    r"(?i)^(owner|user|creator|author|created_?by|tenant|member|account|customer)(_?id)?$"
+)
 _CRITERION = re.compile(
     r"(and|or)[A-Z]\w*(EqualTo|In|Like|Between|Null|GreaterThan|LessThan|LessThanOrEqualTo)$"
 )
@@ -696,6 +715,18 @@ class Tracer:
                     continue
                 if not other.all_labels() and other.text is None and _is_reference(source):
                     return frozenset({Check(self.evidence(module, expr.line), frozenset())})
+        for one, other, field_, unknown in (
+            (left, right, expr.left, expr.right),
+            (right, left, expr.right, expr.left),
+        ):
+            name = _property(ir.simple_name(field_) or "") or ir.simple_name(field_) or ""
+            held = isinstance(field_, ir.Attr | ir.Call) and _OWNER_FIELD.match(name)
+            nothing = not other.all_labels() and other.text is None and other.func is None
+            if held and nothing and _is_reference(unknown):
+                why = (
+                    f"its owner is compared with {ir.text(unknown)[:60]}, whose origin was not seen"
+                )
+                self.opaque(one.all_labels(), self.evidence(module, expr.line), why)
         return frozenset()
 
     def _own_record(self, source: ir.Expr, module: ir.Module) -> bool:
@@ -735,6 +766,30 @@ class Tracer:
     # Calls
 
     def _call(self, expr: ir.Call, env: Env) -> Value:
+        name = ir.simple_name(expr.func) or ""
+        if not expr.args and isinstance(expr.func, ir.Attr) and isinstance(expr.func.obj, ir.Name):
+            if _LOGIN_HOLDER.search(expr.func.obj.id) and _HELD_USER.match(name):
+                return CURRENT_USER  # AuthUserContext.get(), SecurityUtils.getUserId()
+        made = self._apply(expr, env)
+        if _ACCESS_TEST.search(name):
+            labels = frozenset().union(*(self._quiet(a, env).all_labels() for a in expr.args))
+            seen = set(self.found).union(self.unresolved, *(c.covers for c in self.pending))
+            place = self.evidence(env.module, expr.line)
+            why = f"{name}() looks like an access check, but how it decides was not seen"
+            self.opaque(frozenset(labels - seen), place, why)
+        return made
+
+    def _quiet(self, expr: ir.Expr, env: Env) -> Value:
+        """What is known of a simple argument, without evaluating calls a second time."""
+        if isinstance(expr, ir.Name):
+            return env.names.get(expr.id, NOTHING)
+        if isinstance(expr, ir.Attr):
+            return self._attribute(self._quiet(expr.obj, env), expr.name)
+        if isinstance(expr, ir.Call) and isinstance(expr.func, ir.Attr) and not expr.args:
+            return self._quiet(expr.func.obj, env)
+        return NOTHING
+
+    def _apply(self, expr: ir.Call, env: Env) -> Value:
         func = expr.func
         receiver = NOTHING
         name = ir.simple_name(func) or ""
@@ -761,6 +816,11 @@ class Tracer:
                 added = [(f"#{len(receiver.parts)}+{i}", _plain(a)) for i, a in enumerate(args)]
                 env.names[func.obj.id] = compound([*receiver.parts, *added], receiver.labels)
                 return NOTHING
+        if name == "cls" and isinstance(func, ir.Name) and "cls" not in env.names and env.this.cls:
+            made_of = env.this.cls  # @classmethod def of(cls, session): return cls(session)
+            parts = [(f"#{i}", _plain(a)) for i, a in enumerate(args)]
+            parts += [(k, _plain(v)) for k, v in kwargs.items()]
+            return self._initialized(made_of, compound(parts, cls=made_of), args, kwargs)
         if expr.is_new or (isinstance(func, ir.Name) and self._is_class(func.id, env)):
             made = self._construct(name, args, kwargs, env)
             if any(isinstance(a, ir.Other) and "spl" in a.kind for a in expr.args):
@@ -776,7 +836,11 @@ class Tracer:
                 kind = self.project.type_class(target.module, target.returns)
                 return replace(CURRENT_USER, cls=kind)
         if isinstance(target, ir.Func) and target.body is not None:
-            this = receiver if receiver.static is None else Value(cls=target.owner)
+            this = receiver
+            if receiver.static is not None:
+                # A class method inherited from a base still belongs to the class it is called on.
+                held = receiver.static if isinstance(receiver.static, ir.Class) else target.owner
+                this = Value(cls=held)
             if not isinstance(func, ir.Attr):
                 this = env.this
             if this.cls is None:

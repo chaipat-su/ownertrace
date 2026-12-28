@@ -88,6 +88,8 @@ class _Callable:
     cls: ir.Class | None = None
     external: str | None = None
     kwargs: tuple[tuple[str, ir.Literal], ...] = ()
+    # Permission classes given to it, each of which can refuse with 403.
+    refusing: tuple[ir.Class, ...] = ()
 
 
 @dataclass(slots=True)
@@ -186,6 +188,27 @@ class FastAPI:
                 if dependency is not None or param.name in cls.fields:
                     found.setdefault(param.name, (param, cls.module, dependency))
         return [item for item in found.values() if item[2] is not None]
+
+    def reads(self, cls: ir.Class) -> set[str]:
+        """Strings such as "order_id" in a permission class and in the classes it uses."""
+        found: set[str] = set()
+        queue, seen = [cls], list[ir.Class]()
+        while queue and len(seen) < 30:
+            current = queue.pop()
+            if any(current is c for c in seen):
+                continue
+            seen.append(current)
+            queue += self.project.bases(current)
+            for method in current.methods:
+                for expr in ir.walk(method.body or ()):
+                    if isinstance(expr, ir.Lit) and isinstance(expr.value, str):
+                        found.add(expr.value)
+                    symbol = None
+                    if isinstance(expr, ir.Name):
+                        symbol = self.project.resolve(current.module, expr.id)
+                    if isinstance(symbol, ir.Class):
+                        queue.append(symbol)
+        return found
 
     # Routers
 
@@ -322,8 +345,10 @@ class FastAPI:
             for x in lines
         )
 
-    def _variable(self, expr: ir.Expr, module: ir.Module) -> tuple[str, str] | None:
+    def _variable(self, expr: ir.Expr, module: ir.Module, depth: int = 0) -> tuple[str, str] | None:
         """The file and name where a module-level variable is defined."""
+        if depth > 20:  # two modules that import a name from each other
+            return None
         if isinstance(expr, ir.Name):
             if expr.id in module.variables:
                 return module.path, expr.id
@@ -334,16 +359,16 @@ class FastAPI:
                 if found.name in target.variables:
                     return target.path, found.name
                 if found.name in target.imports and target is not module:
-                    return self._variable(ir.Name(found.name, 0), target)
+                    return self._variable(ir.Name(found.name, 0), target, depth + 1)
             return None
         if isinstance(expr, ir.Attr) and isinstance(expr.obj, ir.Name):
             symbol = self.project.resolve(module, expr.obj.id)
             if isinstance(symbol, ir.Module):
-                return self._variable(ir.Name(expr.name, 0), symbol)
+                return self._variable(ir.Name(expr.name, 0), symbol, depth + 1)
         if isinstance(expr, ir.Attr):
             # import app.api.items; app.api.items.router
             for target in self.project.modules_for(module, ir.text(expr.obj)):
-                return self._variable(ir.Name(expr.name, 0), target)
+                return self._variable(ir.Name(expr.name, 0), target, depth + 1)
         return None
 
     def _listed(self, call: ir.Call, module: ir.Module) -> list[_Dependency]:
@@ -493,6 +518,7 @@ class FastAPI:
             found = self._depends(item, owner, ir.text(value))
             if found is None and isinstance(item, ir.Name):
                 found = self._named(item, owner, ir.text(value))
+            found = found or self._maker(item, owner, ir.text(value))
             if found is not None:
                 return found
         return None
@@ -506,6 +532,20 @@ class FastAPI:
             return None
         owner = self.project.modules[place[0]]
         return self._depends(owner.variables[place[1]], owner, kind)
+
+    def models(self, declared: str | None, module: ir.Module) -> list[ir.Class]:
+        """The request models of a parameter type, also behind an alias for a union."""
+        names = [ir.Name(n, 0) for n in re.findall(r"\w+", declared or "")]
+        if len(names) == 1 and (place := self._variable(names[0], module)) is not None:
+            module = self.project.modules[place[0]]
+            names = [e for e in ir.walk(module.variables[place[1]]) if isinstance(e, ir.Name)]
+        found: list[ir.Class] = []
+        for name in names:
+            symbol = self.project.resolve(module, name.id)
+            if isinstance(symbol, ir.Class) and symbol not in found:
+                if _MODELS.intersection(self.project.external_bases(symbol)):
+                    found.append(symbol)
+        return found
 
     def _parameter_dependencies(self, func: ir.Func) -> list[_Dependency]:
         found = [self.dependency_of(p, func.module) for p in func.params]
@@ -583,13 +623,36 @@ class FastAPI:
                 return _Callable(None, line, module, scheme, optional)
             found = self.project.method(symbol, "__call__", 0)
             if isinstance(found, ir.Func):
-                return _Callable(found, line, module, constants=texts, cls=symbol)
+                refusing = self._permission_classes(expr, module)
+                return _Callable(
+                    found, line, module, constants=texts, cls=symbol, refusing=refusing
+                )
             return None
         if name in _SCHEMES:
             return _Callable(None, line, module, name, optional)
         if isinstance(symbol, ir.Func):
             return self._factory(symbol, expr, module, line, texts, kwargs, depth)
         return _Callable(None, line, module, external=ir.text(expr), kwargs=tuple(kwargs.items()))
+
+    def _permission_classes(self, call: ir.Call, module: ir.Module) -> tuple[ir.Class, ...]:
+        """PermissionsDependency([OrderEditPermission]): classes that refuse with 403."""
+        found = []
+        for expr in ir.walk(call):
+            symbol = self.project.resolve(module, expr.id) if isinstance(expr, ir.Name) else None
+            if not isinstance(symbol, ir.Class) or expr is call.func:
+                continue
+            named = re.search(r"Permission|Role|Policy|Access|Scope", symbol.name)
+            bodies = [
+                (m.body or (), c.module) for c in self.project.ancestry(symbol) for m in c.methods
+            ]
+            if any(
+                denial(body, self.project, owner)
+                or named  # raise HTTPException(self.error_code)
+                and any(isinstance(s, ir.Raise) for s in ir.walk_statements(body))
+                for body, owner in bodies
+            ):
+                found.append(symbol)
+        return tuple(found)
 
     def _factory(
         self,
@@ -727,6 +790,7 @@ class FastAPI:
                 items.append(needed)
             elif credentials and (code == 401 or not items):
                 items.append(Atom(Kind.AUTHENTICATED, "", where))
+        items += [Atom(Kind.ROLE, cls.name, place) for cls in target.refusing]
         # The place where the route asks for the dependency comes first.
         return (
             [Atom(Kind.AUTHENTICATED, "", place), *items]
@@ -823,9 +887,24 @@ class _Binder:
             if not is_path_id(param.name):
                 return NOTHING
             return self._identified(IdParam("path", param.name))
+        bodies = framework.models(param.type, module)
+        if len(bodies) > 1:
+            # OrderCreate = ProductOrder | GiftOrder: the client picks one of them.
+            made = [body_value(framework.project, c, self.ids) for c in bodies]
+            self.ids = list(dict.fromkeys(self.ids))
+            parts = {k: v for value in made for k, v in value.parts if v != NOTHING}
+            return compound(list(parts.items()))
         if cls is not None:
             is_model = _MODELS.intersection(framework.project.external_bases(cls))
             return body_value(framework.project, cls, self.ids) if is_model else Value(cls=cls)
+        if re.search(r"(^|\W)(Request|HTTPConnection)\b", param.type or ""):
+            given = [
+                (v, self._identified(IdParam("path", v)))
+                for v in sorted(self._variables)
+                if is_path_id(v)
+                and re.search(rf"[\"']{re.escape(v)}[\"']", "\n".join(module.lines))
+            ]
+            return compound([("path_params", compound(given))])
         if param.name in ("self", "cls") or re.search(
             r"Request\b|Session|Response|Tasks", param.type or ""
         ):
@@ -837,11 +916,25 @@ class _Binder:
             return self._identified(IdParam(sources.get(maker or "", "query"), param.name))
         return NOTHING
 
+    def _explain_class(self, cls: ir.Class, dependency: _Dependency) -> None:
+        """A permission class that reads the ID from the request may check the object."""
+        read = self.framework.reads(cls)
+        labels = frozenset(f"path:{v}" for v in self._variables if v in read)
+        place = evidence(dependency.module, dependency.line)
+        why = f"{cls.name} reads it from the request and may check the object"
+        self.tracer.opaque(labels, place, why)
+
     def run(self, dependency: _Dependency, depth: int) -> Value:
         """Evaluate a dependency once per request, as FastAPI does."""
         target = self.framework.resolve(dependency)
+        unread = ir.text(dependency.target) if target is None else target.external
+        if unread and _AUTH_NAME.search(unread) and not _NOT_AUTH.search(unread):
+            # Its access rule stays UNKNOWN, but what it returns is about the login.
+            return CURRENT_USER
         if target is None or depth > _MAX_DEPTH:
             return NOTHING
+        for cls in target.refusing:
+            self._explain_class(cls, dependency)
         if target.scheme:
             return CURRENT_USER
         if target.func is None:

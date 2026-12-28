@@ -727,3 +727,123 @@ def test_a_nested_function_that_calls_itself(run: Analyze) -> None:
     visit(tree)
     return session.get(Item, item_id)"""
     assert fastapi(run, body=body).ownership is Own.NOT_FOUND
+
+
+PERMISSIONS = """
+from fastapi import Depends, HTTPException, Request
+from .deps import current_user
+class BasePermission:
+    error_code = 403
+    def allowed(self, request): ...
+    def __init__(self, request: Request):
+        self.user = current_user(request)
+        if not self.allowed(request): raise HTTPException(status_code=self.error_code)
+class StaffPermission(BasePermission):
+    def allowed(self, request): return self.user.role == "staff"
+class ItemEditPermission(BasePermission):
+    def allowed(self, request):
+        item = load(request.path_params["item_id"])
+        return item.owner_email == self.user.email
+class PermissionsDependency:
+    def __init__(self, classes): self.classes = classes
+    def __call__(self, request: Request):
+        for permission in self.classes: permission(request)
+"""
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("StaffPermission", Own.NOT_FOUND),
+        # The class reads the ID on its own, so the tool must not say that nothing checks it.
+        ("ItemEditPermission", Own.UNKNOWN),
+    ],
+)
+def test_permission_classes(run: Analyze, name: str, expected: Own) -> None:
+    main = f"""
+from fastapi import Depends, FastAPI
+from .permissions import PermissionsDependency, StaffPermission, ItemEditPermission
+app = FastAPI()
+@app.get("/items/{{item_id}}", dependencies=[Depends(PermissionsDependency([{name}]))])
+def read(item_id: int): return session.get(Item, item_id)
+"""
+    files = {"app/__init__.py": "", "app/deps.py": DEPS, "app/permissions.py": PERMISSIONS}
+    row = run({**files, "app/main.py": main}, "python_fastapi", "read", "GET", "/items/{item_id}")
+    assert (row.auth_status, row.roles) == (Auth.ROLE_BASED, name)
+    assert row.ownership is expected, row.reasons
+
+
+def subject(run: Analyze, handler: str, method: str = "GET", path: str = "/items/{item_id}") -> Row:
+    files = {
+        "app/__init__.py": "",
+        # Two modules that import a name from each other must not hang the tool.
+        "app/a.py": "from .b import Loop\nfrom .b import Reader\n",
+        "app/b.py": "from .a import Loop\nfrom .auth import Reader\n",
+        "app/auth.py": """
+from typing import Annotated
+from fastapi import Depends
+from sso import Authenticator
+def _allow(*scopes): return Depends(Authenticator(scopes))
+Reader = Annotated[Subject, _allow("read")]
+""",
+        "app/schemas.py": """
+from pydantic import BaseModel
+class ByOrder(BaseModel):
+    order_id: int
+class ByGift(BaseModel):
+    gift_id: int
+Create = ByOrder | ByGift
+""",
+        "app/repo.py": """
+class Base:
+    def __init__(self, session): self.session = session
+    @classmethod
+    def of(cls, session): return cls(session)
+class Items(Base):
+    def owned(self, value, user_id):
+        return self.session.query(Item).filter(Item.id == value, Item.user_id == user_id).one()
+""",
+        "app/main.py": f"""
+from fastapi import FastAPI, Request
+from .a import Loop, Reader
+from .repo import Items
+from .schemas import Create
+app = FastAPI()
+{handler}
+""",
+    }
+    return run(files, "python_fastapi", "read", method, path)
+
+
+def test_a_login_library_that_is_not_in_the_tree(run: Analyze) -> None:
+    row = subject(
+        run,
+        '@app.get("/items/{item_id}")\n'
+        "def read(item_id: int, who: Reader, x: Loop):\n"
+        "    return Items.of(session).owned(item_id, who.id)",
+    )
+    # What it demands cannot be read, but the query is still limited to the login.
+    assert (row.auth_status, row.ownership) == (Auth.UNKNOWN, Own.FOUND), row.reasons
+
+
+def test_an_id_that_is_read_from_the_request(run: Analyze) -> None:
+    row = subject(
+        run,
+        '@app.get("/items/{item_id}")\n'
+        "def read(request: Request):\n"
+        '    return session.get(Item, request.path_params["item_id"])',
+    )
+    assert row.ownership is Own.NOT_FOUND, row.reasons
+
+
+def test_a_body_that_is_one_of_several_models(run: Analyze) -> None:
+    row = subject(
+        run,
+        '@app.post("/orders")\n'
+        "def read(body: Create):\n"
+        "    return session.get(Order, body.order_id or body.gift_id)",
+        "POST",
+        "/orders",
+    )
+    assert {p.label for p in row.id_params} == {"body:order_id", "body:gift_id"}
+    assert row.ownership is Own.NOT_FOUND

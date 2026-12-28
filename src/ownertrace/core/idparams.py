@@ -16,11 +16,12 @@ _STRICT = re.compile(
 _WIDE = re.compile(
     r"(?i)(^|_)(slug|key|code|ref|reference|number|no|username|user_?name|user|email|login|account|"
     r"owner|handle|hash|token|file_?name|file|path|name|vin|isbn|sku)$|[a-z](Number|Slug|Key|Name|Code|Ref)$"
+    r"|(^|_)identifier$|(?-i:[a-z]Identifier$)"
 )
 # Identifiers of technical things, not of objects somebody owns.
 _NOT_OBJECTS = re.compile(
     r"(?i)^(client|session|request|correlation|trace|span|transaction_trace|idempotency|google|"
-    r"facebook|apple|device|csrf|locale|lang|app)_?-?(id|token)$"
+    r"facebook|apple|device|csrf|locale|lang)_?-?(id|token)$|^app_?-?token$"
 )
 
 

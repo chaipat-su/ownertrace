@@ -167,6 +167,8 @@ class Project:
             if source.startswith(before) and source.endswith(after) and _inside(module.path, base):
                 middle = source[len(before) : len(source) - len(after)]
                 for target in targets:
+                    if middle and "*" not in target:
+                        continue
                     path = posixpath.normpath(posixpath.join(base, target.replace("*", middle)))
                     hits = self._files(re.sub(r"\.(js|ts|tsx|mjs)$", "", path))
                     if hits:
@@ -391,6 +393,25 @@ def _aliases(tree: SourceTree) -> list[Alias]:
     return sorted(found, key=lambda a: (-len(a[0]), -len(a[1])))
 
 
+def _packages(tree: SourceTree) -> list[Alias]:
+    """import from "@shop/common", where that is the name of a package in this repository."""
+    found: list[Alias] = []
+    for path in tree.files(".json"):
+        folder, _, name = path.rpartition("/")
+        if name != "package.json" or not folder:
+            continue
+        try:
+            package = json.loads(tree.read(path).decode("utf-8", "replace")).get("name")
+        except (UnsafePath, ValueError, AttributeError, RecursionError):
+            continue
+        if isinstance(package, str) and package:
+            source = posixpath.join(folder, "src")
+            found.append(("", package, "", (f"{source}/index", f"{folder}/index")))
+            inside = (f"{source}/*", f"{folder}/*")
+            found.append(("", f"{package}/", "", inside))
+    return found
+
+
 def _strict(text: str) -> str:
     """tsconfig files allow comments and trailing commas."""
     tokens = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/|,(?=\s*[}\]])', re.S)
@@ -418,7 +439,7 @@ def load(tree: SourceTree, language: str, parser: SourceParser) -> Project:
             continue
         if parsed.errors:
             partial.append((path, parsed.errors))
-    aliases = _aliases(tree) if language == "typescript" else []
+    aliases = [*_aliases(tree), *_packages(tree)] if language == "typescript" else []
     return Project(language, modules, partial, unread, aliases)
 
 

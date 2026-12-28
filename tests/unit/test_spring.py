@@ -590,3 +590,93 @@ def test_filter_rules_in_a_library_module(run: Analyze, dependency: str, expecte
     }
     row = run(files, "java_spring", "OrderController.find", "GET", "/orders/{id}")
     assert row.auth_status is expected, row.reasons
+
+
+OPEN = CONFIG.format(rules='.requestMatchers("/**").permitAll()')
+LOGIN_FILTER = """
+package app;
+class LoginFilter implements Filter {
+  public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain) {
+    if (tokens.read(request) == null) { ((HttpServletResponse) response).sendError(401); return; }
+    chain.doFilter(request, response);
+  }
+}
+"""
+REGISTRATION = """
+package app;
+@Configuration
+class Filters {
+  @Bean FilterRegistrationBean<LoginFilter> login() {
+    FilterRegistrationBean<LoginFilter> bean = new FilterRegistrationBean<>();
+    bean.setFilter(new LoginFilter());
+    return bean;
+  }
+}
+"""
+
+
+def test_a_filter_outside_of_the_chain_can_still_refuse(run: Analyze) -> None:
+    files = {"C.java": controller("return null;"), "Security.java": OPEN}
+    assert spring(run, files).auth_status is Auth.PUBLIC
+    files |= {"LoginFilter.java": LOGIN_FILTER, "Filters.java": REGISTRATION}
+    row = spring(run, files)
+    assert row.auth_status is Auth.UNKNOWN
+    assert "LoginFilter is registered separately" in " ".join(row.reasons)
+
+
+@pytest.mark.parametrize(
+    ("bean", "expected", "roles"),
+    [
+        ('@Component("perms") class Perms', Auth.ROLE_BASED, "order:read"),
+        ('@Component("others") class Perms', Auth.UNKNOWN, ""),
+    ],
+)
+def test_a_permission_bean(run: Analyze, bean: str, expected: Auth, roles: str) -> None:
+    text = controller("return null;").replace(
+        "@GetMapping", "@PreAuthorize(\"@perms.hasPermission('order:read')\") @GetMapping", 1
+    )
+    perms = f"package app;\n{bean} {{ boolean hasPermission(String p) {{ return held(p); }} }}\n"
+    row = spring(run, {"C.java": text, "Perms.java": perms})
+    assert (row.auth_status, row.roles) == (expected, roles), row.reasons
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "Order o = repo.findById(id).get();"
+            " if (!o.getOwnerId().equals(LoginContext.get().getId())) { throw new Denied(); }"
+            " return o;",
+            Own.FOUND,
+        ),
+        # Compared with a value of unknown origin: perhaps the login, perhaps not.
+        (
+            "Order o = repo.findById(id).get();"
+            " if (!o.getOwnerId().equals(ticket.holder())) { throw new Denied(); } return o;",
+            Own.UNKNOWN,
+        ),
+        (
+            "if (rules.hidesFromCurrentUser(id)) { return null; } return repo.findById(id);",
+            Own.UNKNOWN,
+        ),
+        ("counter.touch(id); return repo.findById(id);", Own.NOT_FOUND),
+    ],
+)
+def test_checks_of_unseen_origin(run: Analyze, body: str, expected: Own) -> None:
+    text = f"""
+package app;
+@RestController
+class OrderController {{
+  private OrderRepository repo; private Ticket ticket; private Rules rules; private Counter counter;
+  @GetMapping("/orders/{{id}}")
+  Object find(@PathVariable Long id) {{ {body} }}
+}}
+"""
+    helpers = {
+        "Ticket.java": "package app;\nclass Ticket { Long holder() { return raw.read(); } }\n",
+        "Counter.java": "package app;\nclass Counter { void touch(Long id) { n = n + 1; } }\n",
+        "Rules.java": "package app;\nclass Rules {"
+        " boolean hidesFromCurrentUser(Long id) { return flags.on(); } }\n",
+    }
+    row = spring(run, {**helpers, "C.java": text})
+    assert row.ownership is expected, row.reasons
