@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sys
 from collections import Counter
 from collections.abc import Sequence
@@ -22,6 +23,8 @@ from ownertrace.lang.parser import SourceParser
 from ownertrace.report import csv_report, html_report
 from ownertrace.report.table import document
 from ownertrace.routes.noir import RoutesError, load_noir
+
+_NOIR = "noir scan {path} -f json --no-log -o {file}"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -49,9 +52,8 @@ def _arguments() -> argparse.ArgumentParser:
     scan.add_argument(
         "--routes",
         type=Path,
-        required=True,
         metavar="FILE",
-        help='endpoint list from OWASP Noir: "noir scan PATH -f json -o FILE"',
+        help=f"endpoint list from OWASP Noir (required): {_NOIR.format(path='PATH', file='FILE')}",
     )
     scan.add_argument(
         "--config",
@@ -118,12 +120,20 @@ def _positive(value: str) -> int:
 
 
 def _scan(tree: SourceTree, args: argparse.Namespace) -> int:
+    noir = _NOIR.format(path=shlex.quote(str(args.path)), file="routes.json")
+    if args.routes is None:
+        return _fail("--routes FILE is missing. OWASP Noir makes the file:", noir)
     outputs = [p for p in (args.json, args.csv, args.html) if p is not None]
     for path in outputs:
+        if path.resolve().is_relative_to(tree.root):
+            return _fail(
+                f"{path} is inside the scanned directory, which is never written to. "
+                "Choose a place outside of it"
+            )
         if path.exists() and not args.force:
             return _fail(f"{path} exists, use --force to replace it")
-        if path.resolve().is_relative_to(tree.root):
-            return _fail(f"{path} is inside the scanned tree, which is never written to")
+    if not args.routes.exists():
+        return _fail(f"{args.routes} does not exist. OWASP Noir makes the file:", noir)
     declared = Declared()
     if args.config:
         try:
@@ -136,9 +146,17 @@ def _scan(tree: SourceTree, args: argparse.Namespace) -> int:
     except RoutesError as error:
         return _fail(str(error))
     if not routes and not args.allow_empty:
-        return _fail("the route file lists no endpoints")
+        return _fail(
+            "the route file lists no endpoints. Check that Noir scanned the right directory"
+        )
     with SourceParser() as parser:
         result = analyze(tree, routes, parser, declared)
+    if routes and not any(r.file for r in result.rows):
+        result.notes.insert(
+            0,
+            "no endpoint could be matched with a file here, so the route file may belong to "
+            "another directory or version",
+        )
     try:
         if args.json:
             args.json.write_text(json.dumps(document(result), indent=2) + "\n", encoding="utf-8")
@@ -253,8 +271,10 @@ def _check(tree: SourceTree, args: argparse.Namespace) -> int:
     return 0
 
 
-def _fail(message: str) -> int:
+def _fail(message: str, hint: str = "") -> int:
     print(f"ownertrace: {_printable(message)}", file=sys.stderr)
+    if hint:
+        print(f"  {_printable(hint)}", file=sys.stderr)
     return 2
 
 

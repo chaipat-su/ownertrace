@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -150,7 +151,36 @@ def test_reports_are_not_written_into_the_scanned_tree(
     target = tmp_path / "src" / "r.json"
     code = main(["scan", str(tmp_path / "src"), "--routes", str(routes), "--json", str(target)])
     assert code == 2 and not target.exists()
-    assert "inside the scanned tree" in capsys.readouterr().err
+    assert "inside the scanned directory" in capsys.readouterr().err
+
+
+def test_mistakes_of_a_first_scan_say_what_to_do(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def error(*args: str) -> str:
+        assert main(["scan", *args]) == 2
+        return capsys.readouterr().err
+
+    app = tmp_path / "my app"
+    app.mkdir()
+    command = f"  noir scan {shlex.quote(str(app))} -f json --no-log -o routes.json\n"
+    assert error(str(app)).endswith(command)
+    assert error(str(app), "--routes", str(tmp_path / "none.json")).endswith(command)
+    empty = tmp_path / "empty.json"
+    empty.write_text('{"endpoints": []}', encoding="utf-8")
+    assert "Check that Noir scanned the right directory" in error(str(app), "--routes", str(empty))
+
+
+def test_a_route_file_of_another_project_is_noticed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    routes = routes_file(tmp_path)
+    assert main(["scan", str(FIXTURES), "--routes", str(routes)]) == 0
+    assert "another directory" not in capsys.readouterr().out
+    other = tmp_path / "other"
+    other.mkdir()
+    assert main(["scan", str(other), "--routes", str(routes)]) == 0
+    assert "may belong to another directory" in capsys.readouterr().out
 
 
 def test_a_closed_pipe_is_not_a_crash(tmp_path, monkeypatch, capfd) -> None:  # type: ignore[no-untyped-def]

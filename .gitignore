@@ -6,3 +6,6 @@ build/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+# Reports contain source code
+/report.*
+/routes.json

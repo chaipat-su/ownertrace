@@ -15,12 +15,21 @@ It runs offline and only reads the code. It does not build it, start it or send 
 ownertrace is pre-alpha. It handles Spring Boot, FastAPI and NestJS, and it still gets things wrong
 on code it has not seen before. [How often](#how-far-to-trust-it) is measured below.
 
-## Try it on the example
+## Getting started
 
-You need Python 3.11 or later. From a clone of this repository:
+You need Git and Python 3.11 or later. Install ownertrace in its own environment:
 
 ```bash
+git clone https://github.com/chaipat-su/ownertrace.git
+cd ownertrace
+python3 -m venv .venv
+source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install .
+```
+
+The repository has a small Spring Boot application to try it on:
+
+```bash
 ownertrace scan examples/orders --routes examples/orders-routes.json --html report.html
 ```
 
@@ -44,14 +53,17 @@ user can call it.
 ## Scan your own project
 
 ownertrace does not look for routes itself. [OWASP Noir](https://github.com/owasp-noir/noir) does
-that, and ownertrace reads its JSON. Version 1.6.0 of Noir is the one it was tested with.
+that, and ownertrace reads its JSON. Install Noir with `brew install noir`, or in one of
+[the other ways](https://owasp-noir.github.io/noir/get_started/installation/). ownertrace was tested
+with Noir 1.6.0.
 
 ```bash
 noir scan path/to/project -f json --no-log -o routes.json
 ownertrace scan path/to/project --routes routes.json --html report.html --csv report.csv
 ```
 
-There is also `--json`. Reports are not overwritten unless you add `--force`, and
+Use a path outside of the project for the reports, because ownertrace never writes into the code it
+scans. There is also `--json`. Reports are not overwritten unless you add `--force`, and
 `ownertrace check path/to/project` lists the files that could not be parsed.
 
 | Framework | What it reads to find out who gets in |
@@ -115,7 +127,8 @@ parsing happens in a separate process with limits on time and memory. Values fro
 escaped in the HTML report and cannot start a formula in the CSV. Nothing is sent anywhere. The
 reports do contain pieces of the source, so handle them like the source.
 
-On Windows the memory limit does not apply. [Details](docs/limitations.md#skipped-paths).
+On Windows the memory limit does not apply. [Details](docs/limitations.md#skipped-paths). If you find
+a way around any of this, please [report it privately](.github/SECURITY.md).
 
 ## Development
 
@@ -124,7 +137,9 @@ pip install -e ".[dev]"
 pytest && ruff check . && mypy
 ```
 
-The diagrams are drawn from the example code by `docs/diagrams/draw.py`.
+The diagrams are drawn from the example code by `docs/diagrams/draw.py`. After a change to the
+dependencies, update the pinned versions for the GitHub Action with the command at the top of
+`ci/requirements.txt`.
 
 ## License
 
