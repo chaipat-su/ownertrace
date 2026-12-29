@@ -42,4 +42,6 @@ select = ["E", "F", "I", "B", "UP", "S"]
 
 [tool.mypy]
 strict = true
+# Code for one system is guarded at run time, so the result must not depend on the machine.
+platform = "linux"
 files = ["src"]

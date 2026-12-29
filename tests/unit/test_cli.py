@@ -17,7 +17,8 @@ import os, sys
 sys.dont_write_bytecode = True
 def guard(event, args):
     blocked = event.startswith(("socket.", "subprocess.", "os.exec", "os.posix_spawn", "os.system"))
-    if event == "subprocess.Popen":
+    # Python 3.13 can start the worker through posix_spawn, which has an event of its own.
+    if event in ("subprocess.Popen", "os.posix_spawn"):
         blocked = list(args[1])[1:] != ["-I", "-m", "ownertrace.lang.worker"]
     # Integer paths are already-open pipes; the null device is the worker's stderr.
     if event == "open" and isinstance(args[0], (str, bytes)) and args[0] != os.devnull:
