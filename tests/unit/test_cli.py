@@ -19,7 +19,9 @@ def guard(event, args):
     blocked = event.startswith(("socket.", "subprocess.", "os.exec", "os.posix_spawn", "os.system"))
     # Python 3.13 can start the worker through posix_spawn, which has an event of its own.
     if event in ("subprocess.Popen", "os.posix_spawn"):
-        blocked = list(args[1])[1:] != ["-I", "-m", "ownertrace.lang.worker"]
+        # On Windows the command is one string.
+        words = args[1].split(" ") if isinstance(args[1], str) else list(args[1])
+        blocked = words[-3:] != ["-I", "-m", "ownertrace.lang.worker"]
     # Integer paths are already-open pipes; the null device is the worker's stderr.
     if event == "open" and isinstance(args[0], (str, bytes)) and args[0] != os.devnull:
         writes = os.O_WRONLY | os.O_RDWR | os.O_CREAT
