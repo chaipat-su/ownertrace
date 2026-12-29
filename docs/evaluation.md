@@ -66,7 +66,9 @@ reason. A sample of nine endpoints does not find every problem of an application
 | newbee-mall-api, ownership check and login parameter removed by hand | both found |
 | traduora, `@Access` changed to `public` by hand | found as `unclear`, so it cannot fail a job |
 
-The GitHub Action itself has not run on GitHub yet.
+The GitHub Action ran on a pull request with a small demo application. It reported the three changes
+that were made on purpose: a removed ownership filter, an admin check that became a login check, and
+a new endpoint without a check.
 
 ## What this means
 

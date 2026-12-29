@@ -61,8 +61,7 @@ packages.
 On Windows, a path is checked before it is opened. Another process that changes the tree during
 a scan could redirect a read. On Linux and macOS this is prevented.
 
-The memory limit is checked every 20 ms on Linux and macOS. The macOS part has not been confirmed on
-a real Mac yet. Windows has only the time limit. Scan untrusted code on Linux or in a container.
+The memory limit is checked every 20 ms on Linux and macOS. Both are tested in CI. Windows has only the time limit. Scan untrusted code on Linux or in a container.
 
 ## Java syntax
 

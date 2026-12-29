@@ -37,6 +37,7 @@ The changes appear in the job summary. `head.html` in the artifact is the full r
 
 - The reports contain source code. Do not upload them in a repository whose artifacts are visible
   to people who must not read the code.
+- File names in the results start at `source`, not at the root of the repository.
 - Use `pull_request`, not `pull_request_target`. The action needs no secrets and no write access.
 - The action downloads OWASP Noir 1.6.0, checks its SHA-256, and installs the Python packages that
   ownertrace needs. The scan itself uses no network. A Linux x64 runner is required.

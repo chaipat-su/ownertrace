@@ -64,7 +64,7 @@ fi
 
 for side in base head; do
   mkdir -p "$work/$side/$SOURCE"
-  "$NOIR" scan "$work/$side/$SOURCE" -f json --no-log -o "$OUT/$side-routes.json"
+  "$NOIR" scan "$work/$side/$SOURCE" -f json --no-log -o "$OUT/$side-routes.json" >/dev/null
   echo "== $side"
   ownertrace scan "$work/$side/$SOURCE" --routes "$OUT/$side-routes.json" --allow-empty --force \
     --json "$OUT/$side.json" --html "$OUT/$side.html" ${config[@]+"${config[@]}"}
