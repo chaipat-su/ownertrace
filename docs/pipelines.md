@@ -1,7 +1,12 @@
 # Use in a pipeline
 
-The pipeline scans the target branch and the change, and reports only what is different. An
-endpoint that was already open before the change is not reported. By default, nothing fails.
+The job scans the target branch and the change, and reports only the difference. An endpoint that
+was already open before the change is not mentioned. Nothing fails unless you ask for it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="diagrams/pipeline-dark.svg">
+  <img alt="The last commit on main and the pull request are each scanned with Noir and ownertrace. The two JSON reports go into ownertrace diff. The config file is read from main for both scans." src="diagrams/pipeline-light.svg">
+</picture>
 
 ## GitHub
 

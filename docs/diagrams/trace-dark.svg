@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 478" width="880" height="478" role="img">
+<title>How ownertrace reads GET and DELETE /orders/{id} of the example</title>
+<text x="48" y="16" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#f0f6fc" font-weight="600" textLength="105" lengthAdjust="spacingAndGlyphs">GET /orders/17</text>
+<text x="48" y="38" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#f0f6fc" font-weight="600" textLength="127.5" lengthAdjust="spacingAndGlyphs">DELETE /orders/17</text>
+<path d="M8 12H42" fill="none" stroke="#7d8590" stroke-width="1.5"/>
+<path d="M24 34H42" fill="none" stroke="#7d8590" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="48" y="76" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#a5adb8" textLength="142.5" lengthAdjust="spacingAndGlyphs">SecurityConfig.java</text>
+<rect x="48" y="86" width="614" height="113" fill="#161b22"/>
+<text x="56" y="105" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#a5adb8" textLength="15" lengthAdjust="spacingAndGlyphs">16</text>
+<text x="82" y="105" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#f0f6fc" textLength="450" lengthAdjust="spacingAndGlyphs">.requestMatchers(HttpMethod.GET, "/products/**").permitAll()</text>
+<rect x="48" y="111" width="614" height="21" fill="#e8c93a"/>
+<text x="56" y="126" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#1a1a1a" textLength="15" lengthAdjust="spacingAndGlyphs">17</text>
+<text x="82" y="126" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#1a1a1a" textLength="345" lengthAdjust="spacingAndGlyphs">.requestMatchers("/orders/**").authenticated()</text>
+<text x="56" y="147" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#a5adb8" textLength="15" lengthAdjust="spacingAndGlyphs">18</text>
+<text x="82" y="147" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#f0f6fc" textLength="382.5" lengthAdjust="spacingAndGlyphs">.requestMatchers("/orders/export").hasRole("ADMIN")</text>
+<text x="56" y="168" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#a5adb8" textLength="15" lengthAdjust="spacingAndGlyphs">19</text>
+<text x="82" y="168" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#f0f6fc" textLength="375" lengthAdjust="spacingAndGlyphs">.requestMatchers("/refunds/**").hasRole("SUPPORT")</text>
+<text x="56" y="189" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#a5adb8" textLength="15" lengthAdjust="spacingAndGlyphs">20</text>
+<text x="82" y="189" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#f0f6fc" textLength="232.5" lengthAdjust="spacingAndGlyphs">.anyRequest().authenticated());</text>
+<text x="48" y="228" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#a5adb8" textLength="150" lengthAdjust="spacingAndGlyphs">OrderController.java</text>
+<rect x="48" y="238" width="614" height="92" fill="#161b22"/>
+<text x="56" y="257" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#a5adb8" textLength="15" lengthAdjust="spacingAndGlyphs">21</text>
+<text x="82" y="257" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#f0f6fc" textLength="150" lengthAdjust="spacingAndGlyphs">@GetMapping("/{id}")</text>
+<text x="56" y="278" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#a5adb8" textLength="15" lengthAdjust="spacingAndGlyphs">22</text>
+<text x="82" y="278" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#f0f6fc" textLength="262.5" lengthAdjust="spacingAndGlyphs">Order read(@PathVariable Long id) {</text>
+<rect x="48" y="284" width="614" height="21" fill="#e8c93a"/>
+<text x="56" y="299" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#1a1a1a" textLength="15" lengthAdjust="spacingAndGlyphs">23</text>
+<text x="112" y="299" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#1a1a1a" textLength="307.5" lengthAdjust="spacingAndGlyphs">return orders.findById(id).orElseThrow();</text>
+<text x="56" y="320" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#a5adb8" textLength="15" lengthAdjust="spacingAndGlyphs">24</text>
+<text x="82" y="320" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#f0f6fc" textLength="7.5" lengthAdjust="spacingAndGlyphs">}</text>
+<text x="48" y="360" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#a5adb8" textLength="150" lengthAdjust="spacingAndGlyphs">OrderController.java</text>
+<rect x="48" y="370" width="614" height="113" fill="#161b22"/>
+<text x="56" y="389" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#a5adb8" textLength="15" lengthAdjust="spacingAndGlyphs">26</text>
+<text x="82" y="389" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#f0f6fc" textLength="172.5" lengthAdjust="spacingAndGlyphs">@DeleteMapping("/{id}")</text>
+<text x="56" y="410" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#a5adb8" textLength="15" lengthAdjust="spacingAndGlyphs">27</text>
+<text x="82" y="410" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#f0f6fc" textLength="390" lengthAdjust="spacingAndGlyphs">void cancel(@PathVariable Long id, Principal user) {</text>
+<rect x="48" y="416" width="614" height="21" fill="#e8c93a"/>
+<text x="56" y="431" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#1a1a1a" textLength="15" lengthAdjust="spacingAndGlyphs">28</text>
+<text x="112" y="431" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#1a1a1a" textLength="540" lengthAdjust="spacingAndGlyphs">Order order = orders.findByIdAndOwner(id, user.getName()).orElseThrow();</text>
+<text x="56" y="452" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#a5adb8" textLength="15" lengthAdjust="spacingAndGlyphs">29</text>
+<text x="112" y="452" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#f0f6fc" textLength="157.5" lengthAdjust="spacingAndGlyphs">orders.delete(order);</text>
+<text x="56" y="473" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#a5adb8" textLength="15" lengthAdjust="spacingAndGlyphs">30</text>
+<text x="82" y="473" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#f0f6fc" textLength="7.5" lengthAdjust="spacingAndGlyphs">}</text>
+<path d="M8 12V294H48" fill="none" stroke="#7d8590" stroke-width="1.5"/>
+<path d="M41 290L48 294L41 298Z" fill="#7d8590"/>
+<path d="M24 34V426H48" fill="none" stroke="#7d8590" stroke-width="1.5" stroke-dasharray="4 3"/>
+<path d="M41 422L48 426L41 430Z" fill="#7d8590"/>
+<path d="M8 122H48" fill="none" stroke="#7d8590" stroke-width="1.5"/>
+<path d="M41 118L48 122L41 126Z" fill="#7d8590"/>
+<circle cx="24" cy="122" r="3" fill="#f0f6fc"/>
+<path d="M662 122H688" fill="none" stroke="#7d8590" stroke-width="1.5"/>
+<path d="M681 118L688 122L681 126Z" fill="#7d8590"/>
+<text x="694" y="126" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#f0f6fc" font-weight="600" textLength="97.5" lengthAdjust="spacingAndGlyphs">AUTHENTICATED</text>
+<text x="694" y="146" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#a5adb8">The first rule that matches</text>
+<text x="694" y="163" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#a5adb8">decides. Line 18 never</text>
+<text x="694" y="180" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#a5adb8">gets a turn.</text>
+<path d="M662 294H688" fill="none" stroke="#7d8590" stroke-width="1.5"/>
+<path d="M681 290L688 294L681 298Z" fill="#7d8590"/>
+<text x="694" y="298" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#ff9a8f" font-weight="600" textLength="67.5" lengthAdjust="spacingAndGlyphs">NOT_FOUND</text>
+<text x="694" y="318" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#a5adb8">The id goes straight to the</text>
+<text x="694" y="335" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#a5adb8">database. The user is not</text>
+<text x="694" y="352" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#a5adb8">part of the query.</text>
+<path d="M662 426H688" fill="none" stroke="#7d8590" stroke-width="1.5"/>
+<path d="M681 422L688 426L681 430Z" fill="#7d8590"/>
+<text x="694" y="430" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#86d3a0" font-weight="600" textLength="37.5" lengthAdjust="spacingAndGlyphs">FOUND</text>
+<text x="694" y="450" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#a5adb8">Here the query also asks</text>
+<text x="694" y="467" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#a5adb8">for the owner.</text>
+</svg>

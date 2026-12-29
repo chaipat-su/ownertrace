@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 236" width="880" height="236" role="img">
+<title>Both commits are scanned, and the two reports are compared</title>
+<text x="8" y="173" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#1f2328" font-weight="600">main</text>
+<text x="8" y="67" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#1f2328" font-weight="600">pull request</text>
+<path d="M100 168H236" fill="none" stroke="#818b98" stroke-width="1.5"/>
+<path d="M150 168C190 168 180 62 236 62" fill="none" stroke="#818b98" stroke-width="1.5"/>
+<circle cx="112" cy="168" r="5" fill="#1f2328"/>
+<circle cx="236" cy="168" r="5" fill="#1f2328"/>
+<circle cx="236" cy="62" r="5" fill="#1f2328"/>
+<path d="M250 168H296" fill="none" stroke="#818b98" stroke-width="1.5"/>
+<path d="M289 164L296 168L289 172Z" fill="#818b98"/>
+<text x="304" y="172" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#1f2328" textLength="165" lengthAdjust="spacingAndGlyphs">noir + ownertrace scan</text>
+<path d="M480 168H526" fill="none" stroke="#818b98" stroke-width="1.5"/>
+<path d="M519 164L526 168L519 172Z" fill="#818b98"/>
+<text x="534" y="172" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#1f2328" textLength="82.5" lengthAdjust="spacingAndGlyphs">before.json</text>
+<path d="M250 62H296" fill="none" stroke="#818b98" stroke-width="1.5"/>
+<path d="M289 58L296 62L289 66Z" fill="#818b98"/>
+<text x="304" y="66" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#1f2328" textLength="165" lengthAdjust="spacingAndGlyphs">noir + ownertrace scan</text>
+<path d="M480 62H526" fill="none" stroke="#818b98" stroke-width="1.5"/>
+<path d="M519 58L526 62L519 66Z" fill="#818b98"/>
+<text x="534" y="66" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#1f2328" textLength="75" lengthAdjust="spacingAndGlyphs">after.json</text>
+<path d="M236 180V210H296" fill="none" stroke="#818b98" stroke-width="1.5" stroke-dasharray="4 3"/>
+<path d="M289 206L296 210L289 214Z" fill="#818b98"/>
+<text x="304" y="214" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#1f2328" textLength="105" lengthAdjust="spacingAndGlyphs">ownertrace.yml</text>
+<text x="418" y="214" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#59636e">is used for both scans, so a pull request cannot edit its own rules</text>
+<path d="M632 168H650V62H632" fill="none" stroke="#818b98" stroke-width="1.5"/>
+<path d="M650 115H684" fill="none" stroke="#818b98" stroke-width="1.5"/>
+<path d="M677 111L684 115L677 119Z" fill="#818b98"/>
+<text x="692" y="119" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="12.5" fill="#1f2328" font-weight="600" textLength="112.5" lengthAdjust="spacingAndGlyphs">ownertrace diff</text>
+<text x="692" y="139" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#59636e">lists what became looser</text>
+</svg>

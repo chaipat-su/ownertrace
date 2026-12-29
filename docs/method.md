@@ -8,8 +8,20 @@
    role. A requirement that cannot be read has a third value, unknown.
 3. The result is `UNKNOWN` only if the unread part can change the answer.
 
-Spring rules are evaluated in the order in which they are written, because Spring uses the first
-match. A longest-pattern rule gives different answers.
+For example, `@custom` stands for a call that cannot be read:
+
+| Rule | Anonymous | Ordinary user | Every role | Result |
+| --- | --- | --- | --- | --- |
+| `permitAll()` | in | in | in | `PUBLIC` |
+| `isAuthenticated()` | out | in | in | `AUTHENTICATED` |
+| `hasRole('ADMIN')` | out | out | in | `ROLE_BASED` |
+| `hasRole('ADMIN') and @custom` | out | out | ? | `ROLE_BASED`, with a reason |
+| `isAuthenticated() and @custom` | out | ? | ? | `UNKNOWN` |
+
+Spring uses the first rule that matches, so the rules are evaluated in the order in which they are
+written. In [the example](../examples/orders/src/main/java/shop/SecurityConfig.java), line 18 asks
+for the role `ADMIN` on `/orders/export`. Line 17 already matches that path, so any logged-in user
+gets the export. Picking the longest pattern instead would report `ADMIN`.
 
 ## Ownership
 
