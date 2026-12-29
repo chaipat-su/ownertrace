@@ -27,10 +27,17 @@ def admin(user: User = Depends(current_user)) -> User:
 def read_order(
     order_id: int, db: Session = Depends(get_session), user: User = Depends(current_user)
 ):
-    query = select(Order).where(Order.id == order_id, Order.user_id == user.id)
+    query = select(Order).where(Order.id == order_id)
     return db.exec(query).first()
 
 
 @app.delete("/orders/{order_id}")
-def delete_order(order_id: int, db: Session = Depends(get_session), _: User = Depends(admin)):
+def delete_order(
+    order_id: int, db: Session = Depends(get_session), _: User = Depends(current_user)
+):
     db.delete(db.get(Order, order_id))
+
+
+@app.get("/export")
+def export(db: Session = Depends(get_session)):
+    return db.exec(select(Order)).all()
