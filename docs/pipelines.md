@@ -10,13 +10,8 @@ was already open before the change is not mentioned. Nothing fails unless you as
 
 ## GitHub
 
-Save this as `.github/workflows/authorization.yml` in the repository of your application. Then change
-two things:
-
-1. Replace `COMMIT` with the full SHA of
-   [a commit on main](https://github.com/chaipat-su/ownertrace/commits/main). There is no release yet.
-2. Set `source` to the directory of the application, or remove the line if it is the whole
-   repository.
+Save this as `.github/workflows/authorization.yml` in the repository of your application. Set
+`source` to the directory of the application, or remove the line if it is the whole repository.
 
 ```yaml
 name: Authorization
@@ -32,7 +27,7 @@ jobs:
           fetch-depth: 2 # the merge commit and the target branch
           persist-credentials: false
       - id: ownertrace
-        uses: chaipat-su/ownertrace@COMMIT
+        uses: chaipat-su/ownertrace@8d4f14f487835a6a976b5170811f6605a1169ebc
         with:
           source: backend
           # config: .github/ownertrace.yml
@@ -49,6 +44,8 @@ The changes appear in the job summary. `head.html` in the artifact is the full r
 - The reports contain source code. Do not upload them in a repository whose artifacts are visible
   to people who must not read the code.
 - File names in the results start at `source`, not at the root of the repository.
+- There is no release yet, so the example names a commit. To update, use a newer one from
+  [main](https://github.com/chaipat-su/ownertrace/commits/main).
 - Use `pull_request`, not `pull_request_target`. The action needs no secrets and no write access.
 - The action downloads OWASP Noir 1.6.0, checks its SHA-256, and installs the Python packages in
   [ci/requirements.txt](../ci/requirements.txt), which are pinned by hash. The scan itself uses no
