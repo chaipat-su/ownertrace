@@ -1,0 +1,21 @@
+name: Authorization
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: ownertrace
+        uses: ./
+        with:
+          source: demo
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ownertrace
+          path: ${{ steps.ownertrace.outputs.reports }}
