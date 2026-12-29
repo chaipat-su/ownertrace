@@ -10,7 +10,13 @@ was already open before the change is not mentioned. Nothing fails unless you as
 
 ## GitHub
 
-Replace `OWNER/ownertrace@REF` with the repository and the full commit SHA you want to use.
+Save this as `.github/workflows/authorization.yml` in the repository of your application. Then change
+two things:
+
+1. Replace `COMMIT` with the full SHA of
+   [a commit on main](https://github.com/chaipat-su/ownertrace/commits/main). There is no release yet.
+2. Set `source` to the directory of the application, or remove the line if it is the whole
+   repository.
 
 ```yaml
 name: Authorization
@@ -21,17 +27,17 @@ jobs:
   compare:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2 # the merge commit and the target branch
           persist-credentials: false
       - id: ownertrace
-        uses: OWNER/ownertrace@REF
+        uses: chaipat-su/ownertrace@COMMIT
         with:
           source: backend
           # config: .github/ownertrace.yml
           # fail-on: looser-access,lost-ownership-check
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ownertrace
@@ -44,8 +50,9 @@ The changes appear in the job summary. `head.html` in the artifact is the full r
   to people who must not read the code.
 - File names in the results start at `source`, not at the root of the repository.
 - Use `pull_request`, not `pull_request_target`. The action needs no secrets and no write access.
-- The action downloads OWASP Noir 1.6.0, checks its SHA-256, and installs the Python packages that
-  ownertrace needs. The scan itself uses no network. A Linux x64 runner is required.
+- The action downloads OWASP Noir 1.6.0, checks its SHA-256, and installs the Python packages in
+  [ci/requirements.txt](../ci/requirements.txt), which are pinned by hash. The scan itself uses no
+  network. A Linux x64 runner is required.
 
 ## Other systems
 

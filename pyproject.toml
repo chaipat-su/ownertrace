@@ -21,6 +21,9 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.8", "mypy>=1.13", "types-pyyaml"]
 
+[project.urls]
+Repository = "https://github.com/chaipat-su/ownertrace"
+
 [project.scripts]
 ownertrace = "ownertrace.cli:main"
 
