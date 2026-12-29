@@ -1,89 +1,130 @@
 # ownertrace
 
-ownertrace reads the source code of a web application and lists its endpoints with who can reach
-them, which parameters name an object, and whether the code compares that object with the current
-user. Penetration testers and code reviewers get a list of endpoints to test for IDOR and
-privilege escalation, with a file and line for every answer.
+ownertrace reads the source of a web application and writes down, for every endpoint, who can call
+it and whether the object ID in the request is ever compared with the logged-in user. It is meant
+for pentesters and code reviewers who need a list of endpoints to try for IDOR and privilege
+escalation, and want to see the line of code behind each entry.
 
-It works offline and never builds or runs the code it reads.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/trace-dark.svg">
+  <img alt="Two requests followed through the example. GET and DELETE /orders/17 both match the rule on line 17 of SecurityConfig.java, so any logged-in user gets in. GET loads the order with findById(id) and is reported as NOT_FOUND. DELETE loads it with findByIdAndOwner(id, user.getName()) and is reported as FOUND." src="docs/diagrams/trace-light.svg">
+</picture>
 
-> **Status: pre-alpha.** It is not a vulnerability scanner. Its output says what a person should
-> review, not what is vulnerable.
+It runs offline and only reads the code. It does not build it, start it or send requests.
 
-| Framework | Access rules read | Ownership evidence |
-| --- | --- | --- |
-| Spring Boot (Java) | `SecurityFilterChain` rules in order, `@PreAuthorize`, `@PostAuthorize`, `@Secured`, `@RolesAllowed`, Apache Shiro URL rules, logins from argument resolvers | yes |
-| FastAPI (Python) | `Depends`, `Security`, router and application dependencies, role checkers, `@requires` of Starlette | yes |
-| NestJS (TypeScript) | Guards, global guards, metadata, composed decorators, middleware | yes |
+ownertrace is pre-alpha. It handles Spring Boot, FastAPI and NestJS, and it still gets things wrong
+on code it has not seen before. [How often](#how-far-to-trust-it) is measured below.
 
-## Use
+## Try it on the example
 
-Requires Python 3.11 or later. Routes come from [OWASP Noir](https://github.com/owasp-noir/noir),
-which you run first. ownertrace was tested with the JSON of Noir 1.6.0.
+You need Python 3.11 or later. From a clone of this repository:
 
 ```bash
 pip install .
-noir scan path/to/project -f json --no-log -o routes.json
-ownertrace scan path/to/project --routes routes.json \
-  --json out.json --csv out.csv --html out.html
+ownertrace scan examples/orders --routes examples/orders-routes.json --html report.html
 ```
 
-Without an output option, the command prints a summary. `--force` replaces existing reports.
-`ownertrace check path/to/project` lists the files that cannot be read or parsed.
+```text
+Endpoints: 6, analyzed: 6
+Access:    PUBLIC 1, AUTHENTICATED 4, ROLE_BASED 1
+Ownership: FOUND 1, NOT_FOUND 2, NOT_APPLICABLE 2, UNKNOWN 1
+Should be reviewed first, no ownership check found:
+  GET /orders/{id}  src/main/java/shop/OrderController.java:21
+Wrote report.html
+```
 
-## Use in a pipeline
+`report.html` is a single file that opens without a network connection:
+
+![The report for the example. The list on the left groups the endpoints by what to review first. The entry for GET /orders/{id} shows the line that loads the order without looking at the user.](docs/images/report.png)
+
+One entry is easy to miss when reading the code. `SecurityConfig.java` asks for the role `ADMIN` on
+`/orders/export`, but an earlier rule already matches that path. The report says that any logged-in
+user can call it.
+
+## Scan your own project
+
+ownertrace does not look for routes itself. [OWASP Noir](https://github.com/owasp-noir/noir) does
+that, and ownertrace reads its JSON. Version 1.6.0 of Noir is the one it was tested with.
 
 ```bash
-ownertrace diff before.json after.json --markdown summary.md
+noir scan path/to/project -f json --no-log -o routes.json
+ownertrace scan path/to/project --routes routes.json --html report.html --csv report.csv
 ```
 
-This compares two JSON reports and lists only what a change made looser or left unchecked. It
-fails the job only if you ask for it with `--fail-on`. The repository also has a GitHub Action and a
-script for other systems that run Noir and both scans. See [docs/pipelines.md](docs/pipelines.md).
+There is also `--json`. Reports are not overwritten unless you add `--force`, and
+`ownertrace check path/to/project` lists the files that could not be parsed.
 
-If the tool does not recognize the access checks of your application, you can
-[name them in a config file](docs/pipelines.md#name-the-checks-of-your-application).
-
-## Read the result
-
-| Column | Values |
+| Framework | What it reads to find out who gets in |
 | --- | --- |
-| `auth_status` | `PUBLIC`, `AUTHENTICATED`, `ROLE_BASED`, `DENIED`, `NO_CHECK_FOUND`, `UNKNOWN` |
-| `roles` | The roles or permissions as an expression, such as `(ADMIN OR STAFF) AND order:read` |
-| `object_id_params` | Path, query and body values that probably name an object |
-| `ownership_check` | `FOUND`, `NOT_FOUND`, `NOT_APPLICABLE`, `UNKNOWN` |
-| `review_reason` | Why a person should look at the row |
+| Spring Boot | `SecurityFilterChain` rules in order, `@PreAuthorize`, `@PostAuthorize`, `@Secured`, `@RolesAllowed`, Apache Shiro URL rules, logins from argument resolvers |
+| FastAPI | `Depends` and `Security` on routes, routers and the application, role checkers, `@requires` from Starlette |
+| NestJS | Guards, global guards, metadata, composed decorators, middleware |
 
-- Start with rows that are reachable by ordinary users and have `NOT_FOUND`. The HTML report lists
-  them first.
-- `FOUND` means that a comparison with the current user was seen. It does not mean that the
-  comparison is correct or sufficient.
-- `UNKNOWN` always has a reason. The tool does not guess when code cannot be followed.
-- `ROLE_BASED` with a reason means that an ordinary user is refused, but that part of the rule
-  could not be read.
+If your application has its own guard or gateway that the tool cannot read, you can
+[describe it in a config file](docs/pipelines.md#name-the-checks-of-your-application).
 
-**On code it has not seen before, the tool still makes mistakes.** In the last blind test, 17 of 54
-access results and 4 of 54 ownership results were wrong before the causes were fixed. Treat
-`NO_CHECK_FOUND` for a whole application as a sign that its access rules were not recognized.
+## What the values mean
 
-Measured results are in [docs/evaluation.md](docs/evaluation.md), the method and the research
-behind it in [docs/method.md](docs/method.md), and the known gaps in
-[docs/limitations.md](docs/limitations.md).
+`auth_status` says who gets in:
 
-## Guarantees
+| Value | Meaning |
+| --- | --- |
+| `PUBLIC` | A rule lets everybody in. |
+| `AUTHENTICATED` | Any logged-in user. |
+| `ROLE_BASED` | Only some roles, listed in `roles`, for example `(ADMIN OR STAFF) AND order:read`. |
+| `DENIED` | Nobody. |
+| `NO_CHECK_FOUND` | No rule was found. If the whole application says this, its rules were probably not recognized. |
+| `UNKNOWN` | There is something, but it could not be read. `review_reason` says what. |
 
-- No network access and no telemetry.
-- The only other process it starts is its own parser, so a hostile file cannot stop a scan.
-- The target is only read. It is never built, run or modified.
-- Symlinks are not followed, and files over the size limit are skipped.
-- Values from the target are escaped in HTML, and cannot start a formula in CSV.
+`ownership_check` says what happens to the object IDs listed in `object_id_params`:
 
-## Develop
+| Value | Meaning |
+| --- | --- |
+| `FOUND` | The object is compared with the current user somewhere. Whether that comparison is right is for you to check. |
+| `NOT_FOUND` | The ID reaches a data access and no comparison was seen. Start here. |
+| `NOT_APPLICABLE` | The request has no object ID. |
+| `UNKNOWN` | The code could not be followed to the end. `review_reason` says where it stopped. |
+
+None of these values means that an endpoint is vulnerable.
+
+## How far to trust it
+
+In the last blind test, the tool saw 54 endpoints of six applications for the first time:
+
+| | Right | `UNKNOWN` | Wrong |
+| --- | --- | --- | --- |
+| Access | 9 | 28 | 17 |
+| Ownership | 31 | 19 | 4 |
+
+The causes were fixed afterwards, but the next application with a style of its own will bring new
+ones. A mistake usually affects a whole application at once, so check a few rows by hand before you
+rely on the rest. [docs/evaluation.md](docs/evaluation.md) has every round and what went wrong,
+[docs/limitations.md](docs/limitations.md) lists the known gaps, and
+[docs/method.md](docs/method.md) explains how the analysis works.
+
+## In a pipeline
+
+`ownertrace diff before.json after.json` lists only what a change made looser or left unchecked. A
+GitHub Action and a script for other systems run Noir and both scans for you. By default they report
+and never fail the job. See [docs/pipelines.md](docs/pipelines.md).
+
+## Scanning code you do not trust
+
+The scanned code is treated as hostile. Symlinks are not followed, oversized files are skipped, and
+parsing happens in a separate process with limits on time and memory. Values from the code are
+escaped in the HTML report and cannot start a formula in the CSV. Nothing is sent anywhere. The
+reports do contain pieces of the source, so handle them like the source.
+
+On Windows the memory limit does not apply. [Details](docs/limitations.md#skipped-paths).
+
+## Development
 
 ```bash
 pip install -e ".[dev]"
 pytest && ruff check . && mypy
 ```
+
+The diagrams are drawn from the example code by `docs/diagrams/draw.py`.
 
 ## License
 

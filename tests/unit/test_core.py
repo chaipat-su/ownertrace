@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import re
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -185,7 +186,7 @@ def test_html_escapes_everything() -> None:
     assert "img" not in [t for t, _ in tags]
     assert [t for t, _ in tags].count("script") == 1
     assert not any(k.startswith("on") or k == "src" for _, keys in tags for k in keys)
-    assert links == ["#found"]  # Only to a section of the same page.
+    assert links == ["#found", "#e1"]  # Only to places on the same page.
     assert "\x1b" not in page and "\u202e" not in page
     assert "default-src 'none'" in page and "http://" not in page and "https://" not in page
 
@@ -203,8 +204,24 @@ def test_html_starts_with_the_rows_to_review() -> None:
         row("/first", "spring", AuthStatus.AUTHENTICATED, OwnershipStatus.NOT_FOUND),
     ]
     page = html_report.render(Result(rows, 1, [], [], []))
-    order = sorted(("/other", "/found", "/admin", "/first"), key=page.index)
-    assert order == ["/first", "/admin", "/found", "/other"]
+    for part in page.split("<main>"):  # The index and the entries.
+        order = sorted(("/other", "/found", "/admin", "/first"), key=part.index)
+        assert order == ["/first", "/admin", "/found", "/other"]
+    assert "<h1>2 of 4 endpoints to review</h1>" in page
+    # Every link of the index has a target.
+    targets = set(re.findall(r'href="#(\w+)"', page))
+    assert len(targets) == 8 and all(f'id="{t}"' in page for t in targets)
+
+
+def test_html_says_a_missing_check_once() -> None:
+    row = Row("GET", "/a", "h", "f", 1, "spring", AuthStatus.AUTHENTICATED)
+    row.ownership = OwnershipStatus.NOT_FOUND
+    row.id_params = [IdParam("path", "id"), IdParam("body", "shop")]
+    row.reasons = ["id, body:shop: no comparison with the current user found"]
+    assert "<dt>Why</dt>" not in html_report.render(Result([row], 1, [], [], []))
+    # A reason about some of the IDs says more than the ownership line.
+    row.reasons = ["body:shop: no comparison with the current user found"]
+    assert "<dt>Why</dt>" in html_report.render(Result([row], 1, [], [], []))
 
 
 @pytest.mark.parametrize("start", ["=", "+", "-", "@", "\t=", "\r=", " =", "\n@", "＝"])
